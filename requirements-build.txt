@@ -1,0 +1,9 @@
+pyinstaller>=6.0
+pandas
+openpyxl
+xlrd>=2.0.1
+PyMuPDF
+Pillow
+chardet
+requests
+packaging

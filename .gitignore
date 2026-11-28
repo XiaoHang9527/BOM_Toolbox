@@ -1,0 +1,30 @@
+# Local Python environments and generated files
+.venv/
+.venv-*/
+.build-python/
+.publish-work/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+build/
+dist/
+.pyinstaller-cache/
+*.exe
+
+# User settings, logs and input/output documents
+bom_toolbox_config.json
+bom_toolbox_config.json.tmp
+bom_swap_config.json
+bom_checker_config.json
+bom_comparer_config.json
+config.json
+*.log
+logs/
+*.xls
+*.xlsx
+*.xlsm
+*.csv
+*.pdf
+*_preview.png
+.env
+.env.*
