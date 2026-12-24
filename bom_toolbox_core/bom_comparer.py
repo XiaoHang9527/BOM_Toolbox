@@ -5,6 +5,12 @@ if __name__ == "__main__":
 import os
 import sys
 import json
+from collections import defaultdict
+from copy import deepcopy
+from decimal import Decimal, InvalidOperation
+from hashlib import file_digest
+from pathlib import Path
+import openpyxl
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, font as tk_font
 from tkinter.font import Font
@@ -31,7 +37,7 @@ try:
     from packaging import version as pkg_version
 except ImportError:
     from bom_toolbox_core.optional_dependency_compat import version as pkg_version
-from bom_toolbox_core.bom_excel_compat import read_excel
+from bom_toolbox_core.bom_excel_compat import FILE_TYPES, read_table, split_refs, standardize
 from bom_toolbox_core.shared_config import load_section, save_section
 
 # 定义版本信息和更新相关常量
@@ -50,6 +56,149 @@ if sys.platform.startswith('win'):
     import locale
     locale.setlocale(locale.LC_ALL, 'C')
 
+from bom_toolbox_core.differences import Difference, write_report, write_text_report
+from bom_toolbox_core.desktop_jobs import run_job
+from bom_toolbox_core.comparison_view import DifferenceView, SourceView
+
+
+def _file_digest(path):
+    """Detect same-name saves even when size and modification time do not change."""
+    with open(path, "rb") as stream:
+        return file_digest(stream, "sha256").digest()
+
+
+def _text(value):
+    if isinstance(value, str):
+        return value.strip()
+    return "" if pd.isna(value) else str(value).strip()
+
+
+def _quantity(values):
+    """Sum numeric quantities, retaining explicit blanks and non-numeric values."""
+    if not values:
+        return "无数量列"
+    numbers = []
+    other = []
+    for value in values:
+        try:
+            number = Decimal(value)
+            if number.is_finite() and abs(number.adjusted()) <= 308:
+                numbers.append(number)
+                continue
+        except InvalidOperation:
+            pass
+        other.append(value or "空白")
+    result = []
+    if numbers:
+        total = format(sum(numbers), "f")
+        result.append(total.rstrip("0").rstrip(".") if "." in total else total)
+    return " + ".join(result + sorted(other))
+
+
+def _list_values(values):
+    return " / ".join(v or "空白" for v in sorted(values))
+
+
+def _dnp_flags(frame):
+    """Read row flags by physical source number, including after filtering blank lines."""
+    source = frame.attrs.get("source_rows", range(1, len(frame) + 1))
+    if len(source) != len(frame):
+        raise ValueError("预览数据行数与源行索引不符，请重新选择文件。")
+    dnp = set(frame.attrs.get("dnp_rows", ()))
+    return [number in dnp for number in source]
+
+
+class _BOMIndex:
+    """Compare complete sets of material options at each designator, independent of row order."""
+
+    def __init__(self, frame):
+        self.by_ref = defaultdict(set)
+        self.refs = defaultdict(set)
+        quantities = defaultdict(list)
+        self.values = {key: defaultdict(set) for key in ("Description", "MPN")}
+        self.by_position = defaultdict(list)
+        self.unplaced = set()
+        self.dnp = defaultdict(set)
+        self.dnp_rows = defaultdict(list)
+        self.pn_lines = defaultdict(list)
+        self.ref_lines = defaultdict(list)
+        self.excluded_lines = defaultdict(list)
+        self.dnp_by_ref = defaultdict(list)
+        self.positions = {}
+        source = frame.attrs.get("source_rows", range(1, len(frame) + 1))
+        # Skip unused supplier fields and avoid copying DataFrame metadata for each row.
+        names = ("P/N", "Reference", "Quantity", "Description", "MPN")
+        indices = [(name, frame.columns.get_loc(name)) for name in names if name in frame]
+        for raw, excluded, line in zip(frame.to_numpy(copy=False), _dnp_flags(frame), source):
+            row = {name: raw[i] for name, i in indices}
+            pn = _text(row["P/N"])
+            refs = tuple(sorted(set(split_refs(_text(row["Reference"])))))
+            self.positions[line] = (pn, refs, excluded)
+            if excluded:
+                self.excluded_lines[pn].append(line)
+                for ref in refs or ("",):
+                    self.dnp[ref].add(pn)
+                    self.dnp_by_ref[ref].append(line)
+                self.dnp_rows[pn].append((_text(row.get("Quantity")), _text(row.get("Description")),
+                                          _text(row.get("MPN"))))
+                continue
+            if not pn:
+                if refs:
+                    raise ValueError("有位号对应的料号为空，请补全后再比对。")
+                continue
+            self.pn_lines[pn].append(line)
+            self.refs[pn].update(refs)
+            for ref in refs:
+                self.by_ref[ref].add(pn)
+                self.ref_lines[ref].append(line)
+            if not refs:
+                self.unplaced.add(pn)
+                self.ref_lines[""].append(line)
+            qty = _text(row.get("Quantity"))
+            if "Quantity" in row:
+                quantities[pn].append(qty)
+            for key in self.values:
+                self.values[key][pn].add(_text(row.get(key)))
+            self.by_position[pn, refs].append((qty, _text(row.get("Description")), _text(row.get("MPN"))))
+
+        self.quantities = {pn: _quantity(values) for pn, values in quantities.items()}
+
+    def lines(self, pn, refs=None, mode="active"):
+        if mode == "ref":
+            return tuple(self.ref_lines.get(refs[0], ()))
+        if mode == "dnp":
+            return tuple(self.excluded_lines.get(pn, ()))
+        rows = self.pn_lines.get(pn, ())
+        if mode == "state":
+            rows = (*self.ref_lines.get(refs[0], ()), *self.dnp_by_ref.get(refs[0], ()))
+            return tuple(sorted(n for n in rows if self.positions[n][0] == pn))
+        if refs is None:
+            return tuple(rows)
+        candidates = self.ref_lines.get(refs[0] if refs else "", ())
+        return tuple(n for n in (candidates if len(candidates) < len(rows) else rows)
+                     if self.positions[n][:2] == (pn, refs))
+
+    def assembly_state(self, ref, pn):
+        active = pn in self.by_ref.get(ref, ()) if ref else pn in self.unplaced
+        excluded = pn in self.dnp.get(ref, ())
+        if active and excluded:
+            return "贴装及不贴装并存"
+        if active:
+            return "贴装"
+        return "不贴装" if excluded else "无记录"
+
+    def quantity(self, pn):
+        return self.quantities.get(pn, "无数量列")
+
+    def options(self, ref, show_mpn):
+        def label(pn):
+            mpns = self.values["MPN"][pn]
+            if show_mpn and mpns != {""}:
+                return f"{pn} (MPN: {_list_values(mpns)})"
+            return pn
+        return " ".join(" / ".join(label(pn) for pn in sorted(self.by_ref[ref])).splitlines())
+
+
 class BOMComparer:
     def __init__(self, parent_window=None):
         """初始化BOM比较器
@@ -65,6 +214,7 @@ class BOMComparer:
             'Item': ['Item', 'item', '序号', 'Number'],
             'P/N': ['P/N', '料号', '物料编码', '物料编号', 'Part Number', '型号'],
             'Reference': ['Reference', 'Ref', 'ref', '位号'],
+            'Quantity': ['Quantity', 'QTY', '数量', '用量'],
             'Description': ['Description', '描述', '物料描述'],
             'MPN': ['Manufacturer P/N', 'MPN', '制造商料号', '厂家料号', '生产商料号']
         }
@@ -74,6 +224,10 @@ class BOMComparer:
 
         # 替代料映射字典 - 可以由用户配置
         self.alternative_map = {}
+        self.configured_alternatives = {}
+        self.mapping_changed = False
+        self.report_targets = {}
+        self.differences = []
 
         # 进度回调函数
         self.progress_callback = None
@@ -113,7 +267,7 @@ class BOMComparer:
             field_mappings (dict): 字段映射字典，格式为 {标准字段名: [可能的别名列表]}
         """
         # 确保必要的字段存在
-        required_fields = ['Item', 'P/N', 'Reference', 'Description', 'MPN']
+        required_fields = ['Item', 'P/N', 'Reference', 'Quantity', 'Description', 'MPN']
         for field in required_fields:
             if field not in field_mappings:
                 field_mappings[field] = self.field_mappings.get(field, [])
@@ -146,125 +300,34 @@ class BOMComparer:
             'Quantity': 80    # Quantity列宽度限制为80像素
         }
 
-        # 对每一列优化宽度
-        for col in columns:
-            # 初始宽度为列标题宽度
-            header_width = font.measure(str(col)) + 20
+        # Deterministic sampling, without iloc repeatedly copying source_rows metadata.
+        rows = data.to_numpy(copy=False)
+        step = max(1, len(rows) // sample_size)
+        sample = rows[::step][:sample_size]
+        for i, col in enumerate(columns):
+            width = max([80, font.measure(str(col)) + 20] +
+                        [font.measure(str(row[i])[:80]) + 20 for row in sample])
+            tree.column(col, width=min(column_max_widths.get(col, 300), width))
 
-            # 采样数据行以计算内容的最大宽度
-            max_content_width = 0
-            sample_indices = list(range(min(sample_size, len(data))))
-            if len(data) > sample_size:
-                # 随机选择一些行
-                sample_indices = random.sample(range(len(data)), sample_size)
+    COLUMN_NAMES = {"quantity": "Quantity", "pn": "P/N", "reference": "Reference",
+                    "description": "Description", "mfr_pn": "MPN", "item": "Item"}
 
-            for i in sample_indices:
-                content = str(data.iloc[i].get(col, ''))
-                content_width = font.measure(content) + 20
-                max_content_width = max(max_content_width, content_width)
+    def import_mapping(self):
+        return {key: list(self.field_mappings.get(field, [])) for key, field in self.COLUMN_NAMES.items()}
 
-            # 获取该列的最大宽度限制（如果有）
-            max_width_limit = column_max_widths.get(col, 300)
-
-            # 设置最终宽度 - 标题宽度和内容宽度的最大值，但不超过列的最大宽度限制
-            final_width = min(max_width_limit, max(header_width, max_content_width, 80))
-            tree.column(col, width=final_width)
-
-    def load_bom(self, file_path):
+    def load_bom(self, file_path, options=None):
         """加载BOM文件并处理"""
         try:
             print(f"\n=== 加载文件: {os.path.basename(file_path)} ===")
 
-            # 检查文件是否存在
-            if not os.path.exists(file_path):
-                raise FileNotFoundError(f"文件不存在: {file_path}")
-
-            # 检查文件扩展名
-            file_ext = os.path.splitext(file_path)[1].lower()
-            if file_ext not in ['.xlsx', '.xls']:
-                raise ValueError("不支持的文件格式，请使用Excel文件(.xlsx或.xls)")
-
-            # 首先不指定header，读取整个文件作为原始数据
-            try:
-                df_raw = read_excel(file_path, header=None)
-            except Exception as e:
-                error_msg = str(e)
-                if "XLRDError" in error_msg:
-                    raise ValueError("不支持的文件格式，请使用Excel文件(.xlsx或.xls)")
-                elif "EmptyDataError" in error_msg:
-                    raise ValueError("文件内容为空，请检查文件是否有数据")
-                elif "PermissionError" in error_msg:
-                    raise ValueError("无法访问文件，请检查文件是否被其他程序占用")
-                elif "Missing optional dependency" in error_msg and "xlrd" in error_msg:
-                    raise ValueError("缺少读取Excel所需的库，请安装xlrd库: pip install xlrd>=2.0.1")
-                else:
-                    raise ValueError(f"读取文件失败: {error_msg}")
-
-            print(f"原始数据行数: {len(df_raw)}")
-
-            # 使用实例的字段映射字典，而不是硬编码的
-            field_mappings = self.field_mappings
-
-            # 尝试识别表头行
-            header_row = -1
-            max_matches = 0
-
-            # 检查前20行，寻找最可能的表头行
-            for row_idx in range(min(20, len(df_raw))):
-                row = df_raw.iloc[row_idx]
-                match_count = 0
-
-                # 计算该行与期望字段的匹配度
-                for field_aliases in field_mappings.values():
-                    for alias in field_aliases:
-                        if any(str(cell).lower() == alias.lower() for cell in row):
-                            match_count += 1
-                            break
-
-                # 记录匹配度最高的行
-                if match_count > max_matches:
-                    max_matches = match_count
-                    header_row = row_idx
-
-            # 如果找不到合适的表头行，尝试读取第一行作为表头
-            if header_row < 0:
-                header_row = 0
-
-            # 重新读取文件，使用识别出的表头行
-            df = read_excel(file_path, header=header_row)
-
-            # 用于存储实际列名到标准列名的映射
-            column_map = {}
-
-            # 检查并映射列名
-            for std_field, possible_names in field_mappings.items():
-                found = False
-                for name in possible_names:
-                    for col in df.columns:
-                        # 精确匹配
-                        if str(col).lower() == name.lower():
-                            column_map[std_field] = col
-                            found = True
-                            break
-                        # 包含匹配（例如"物料编码(P/N)"包含"物料编码"）
-                        elif name.lower() in str(col).lower():
-                            column_map[std_field] = col
-                            found = True
-                            break
-                    if found:
-                        break
-
-            # 检查是否所有必要字段都找到了映射
-            missing_fields = []
-            required_fields = ['P/N', 'Reference']  # 只有这两个字段是绝对必要的
-            optional_fields = ['Description', 'MPN']  # 这些字段是可选的
-
-            for field in required_fields:
-                if field not in column_map:
-                    missing_fields.append(field)
+            signature = _file_digest(file_path)
+            names = self.COLUMN_NAMES
+            table = read_table(file_path, self.import_mapping(), manual=self.parent_window is not None,
+                               options=options)
+            missing_fields = [names[key] for key in ("pn", "reference") if key not in table.columns]
 
             # 如果有必要字段缺失，尝试弹出对话框让用户选择
-            if missing_fields and hasattr(self, 'parent_window'):
+            if missing_fields and self.parent_window is not None:
                 for missing_field in missing_fields[:]:  # 使用切片创建副本，避免在循环中修改
                     # 构建提示信息
                     if missing_field == 'Reference':
@@ -277,12 +340,14 @@ class BOMComparer:
                         title = f"选择{missing_field}列"
                         message = f"未能自动识别{missing_field}列，请手动选择:"
 
-                    # 弹出对话框让用户选择
+                    candidates = [c for c in table.data if c not in table.columns.values()]
+                    if not candidates:
+                        raise ValueError(f"{table.location} 缺少 {missing_field} 列，请检查表头映射。")
                     dialog = FieldMappingDialog(
                         self.parent_window,
                         title,
                         message,
-                        [str(col) for col in df.columns],
+                        candidates,
                         field_type=missing_field
                     )
 
@@ -292,12 +357,13 @@ class BOMComparer:
                         remember = dialog.result['remember']
 
                         # 更新映射
-                        column_map[missing_field] = selected_column
+                        table.columns["pn" if missing_field == "P/N" else "reference"] = selected_column
                         missing_fields.remove(missing_field)
 
                         # 如果用户选择记住选择，更新字段映射
                         if remember:
                             self.field_mappings[missing_field].insert(0, selected_column)
+                            self.mapping_changed = True
                     else:
                         # 用户取消了选择，中断处理
                         raise ValueError(f"用户取消了{missing_field}列的选择")
@@ -307,185 +373,65 @@ class BOMComparer:
                 missing_fields_str = '、'.join(missing_fields)
                 raise ValueError(f"BOM文件缺少必要字段: {missing_fields_str}，请检查文件格式")
 
-            # 添加可选字段的默认值
-            for field in optional_fields:
-                if field not in column_map:
-                    print(f"警告: 未找到字段 '{field}'，将使用默认空值")
-                    # 添加空列
-                    df[field] = ""
-                    column_map[field] = field
+            df_renamed = standardize(table, names)
+            for field in ("Description", "MPN"):
+                if field not in df_renamed:
+                    df_renamed[field] = ""
+            if "Item" not in df_renamed:
+                df_renamed["Item"] = range(1, len(df_renamed) + 1)
+            df_renamed["Reference"] = df_renamed["Reference"].map(lambda v: ",".join(split_refs(v)))
+            df_renamed["P/N"] = df_renamed["P/N"].astype(str).str.strip()
+            # Keep consumables and identical lines. An empty reference does not imply zero quantity.
+            source_rows = table.data.attrs.get("source_rows", range(table.header + 1, table.header + 1 + len(table.data)))
+            excluded_rows = set(table.data.attrs.get("dnp_rows", ()))
+            dnp_mask = pd.Series([n in excluded_rows for n in source_rows], index=df_renamed.index, dtype=bool)
+            missing = (df_renamed["P/N"] == "") & (df_renamed["Reference"] != "") & ~dnp_mask
+            if missing.any():
+                number = source_rows[missing.to_numpy().nonzero()[0][0]]
+                raise ValueError(f"工作表「{table.sheet}」第 {number} 行有位号对应的料号为空，请补全后再比对。")
+            included = (df_renamed["P/N"] != "") | dnp_mask
+            df_renamed = df_renamed[included].reset_index(drop=True)
+            kept_rows = [n for n, keep in zip(source_rows, included) if keep]
+            df_renamed.attrs.update(source_rows=kept_rows, dnp_rows=[n for n in kept_rows if n in excluded_rows],
+                                    import_options=deepcopy(options))
+            if df_renamed.empty:
+                raise ValueError(f"{table.location} 下没有有效料号。")
 
-            # 重命名列以标准化
-            df_renamed = df.rename(columns={v: k for k, v in column_map.items()})
-
-            # 如果没有找到Item字段，创建一个
-            if 'Item' not in column_map:
-                df_renamed['Item'] = range(1, len(df_renamed) + 1)
-
-            # 确保所有必需字段都存在
-            for field in ['Item', 'P/N', 'Reference', 'Description', 'MPN']:
-                if field not in df_renamed.columns:
-                    df_renamed[field] = '' if field != 'Item' else range(1, len(df_renamed) + 1)
-
-            # 查找实际数据开始的行（跳过项目信息行）
-            data_start_row = 0
-
-            # 尝试使用多种方法找到数据起始行
-
-            # 方法1: 基于Item列中的数字
-            if 'Item' in df_renamed.columns:
-                try:
-                    # 查找第一个数字开头的项
-                    numeric_rows = df_renamed[df_renamed['Item'].astype(str).str.match(r'^\d+$')].index
-                    if len(numeric_rows) > 0:
-                        data_start_row = numeric_rows[0]
-                except:
-                    pass
-
-            # 方法2: 基于Reference列的非空值
-            if data_start_row == 0 and 'Reference' in df_renamed.columns:
-                try:
-                    # 查找第一个非空的Reference行
-                    non_empty_refs = df_renamed[df_renamed['Reference'].astype(str).str.strip() != ''].index
-                    if len(non_empty_refs) > 0:
-                        data_start_row = non_empty_refs[0]
-                except:
-                    pass
-
-            # 裁剪数据，保留实际的BOM行
-            if data_start_row > 0:
-                df_renamed = df_renamed.iloc[data_start_row:].reset_index(drop=True)
-
-            # 确保Reference列是字符串类型
-            df_renamed['Reference'] = df_renamed['Reference'].astype(str)
-
-            # 移除空的Reference行
-            df_renamed = df_renamed[df_renamed['Reference'].str.strip() != '']
-            df_renamed = df_renamed[df_renamed['Reference'].str.strip().str.lower() != 'nan']
-
-            # 移除完全相同的重复行
-            df_renamed = df_renamed.drop_duplicates()
-
-            # 重置索引
-            df_renamed = df_renamed.reset_index(drop=True)
-
-            # 数据统计和检查
-            stats = {
-                '总行数': len(df_renamed),
-                '唯一物料数': len(df_renamed['P/N'].unique()),
-                '唯一位号数': len(set(','.join(df_renamed['Reference'].astype(str)).split(','))),
-                '空位号行数': len(df_renamed[df_renamed['Reference'].astype(str).str.strip() == '']),
-                '重复物料行数': len(df_renamed) - len(df_renamed.drop_duplicates(['P/N']))
-            }
-
-            print("\n=== 数据统计 ===")
-            for key, value in stats.items():
-                print(f"{key}: {value}")
-
-            # 检查潜在问题
-            warnings = []
-            if stats['空位号行数'] > 0:
-                warnings.append(f"发现 {stats['空位号行数']} 行空位号数据")
-            if stats['重复物料行数'] > 0:
-                warnings.append(f"发现 {stats['重复物料行数']} 行重复物料")
-
-            if warnings:
-                print("\n=== 警告信息 ===")
-                for warning in warnings:
-                    print(f"警告: {warning}")
-
-            # 检查是否有有效数据
-            if len(df_renamed) == 0:
-                raise ValueError("处理后的BOM数据为空，请检查文件格式和内容")
-
-            # 在处理完数据后，根据Item列识别替代料关系
-            def extract_main_item(item):
-                """从Item值中提取主序号（例如：从'1.2'提取'1'）"""
-                try:
-                    # 尝试将item转换为字符串并分割
-                    item_str = str(item)
-                    if '.' in item_str:
-                        return item_str.split('.')[0]
-                    return item_str
-                except:
-                    return str(item)
-
-            # 创建基于Item的替代料映射
-            item_based_alt_map = {}
-
-            # 检查是否有Item列
-            if 'Item' in df_renamed.columns:
-                # 按主序号分组
-                item_groups = {}
-                for _, row in df_renamed.iterrows():
-                    item_val = row.get('Item')
-                    if pd.notna(item_val):  # 确保不是空值
-                        main_item = extract_main_item(item_val)
-                        if main_item not in item_groups:
-                            item_groups[main_item] = []
-                        item_groups[main_item].append(row)
-
-                # 对每个分组处理替代料关系
-                for main_item, rows in item_groups.items():
-                    if len(rows) > 1:  # 如果同一个主序号有多行
-                        # 收集该组中的所有料号
-                        all_pns = [row['P/N'] for row in rows]
-                        # 将这些料号作为互为替代料关系
-                        if len(all_pns) >= 2:  # 至少需要两个料号才构成替代料关系
-                            # 直接将这些料号作为一个替代料组
-                            # 对组中的每个料号，将其他所有料号作为其替代料
-                            for pn in all_pns:
-                                # 将其他所有料号作为当前料号的替代料
-                                alt_pns = [p for p in all_pns if p != pn]
-                                if alt_pns:  # 确保有替代料
-                                    item_based_alt_map[pn] = alt_pns
-                                    print(f"基于Item识别到替代料关系: {pn} -> {alt_pns}")
-
-            # 将基于Item的替代料关系添加到替代料映射中
-            for main_pn, alt_pns in item_based_alt_map.items():
-                if main_pn not in self.alternative_map:
-                    self.alternative_map[main_pn] = []
-                for alt_pn in alt_pns:
-                    if alt_pn not in self.alternative_map[main_pn]:
-                        self.alternative_map[main_pn].append(alt_pn)
-
-            # 返回处理后的DataFrame
+            # Infer alternatives only within a numbered group and at a shared reference.
+            groups = defaultdict(dict)
+            for number, item, pn, refs in zip(kept_rows, df_renamed["Item"], df_renamed["P/N"], df_renamed["Reference"]):
+                if number in excluded_rows:
+                    continue
+                match = re.fullmatch(r"([0-9]+)\.([0-9]+)", str(item).strip())
+                if match:
+                    for ref in split_refs(refs):
+                        group = groups[match[1], ref]
+                        previous = group.setdefault(match[2], pn)
+                        if previous != pn:
+                            group[match[2]] = None  # repeated sub-item with conflicting PNs
+            alternatives = defaultdict(set)
+            for group in groups.values():
+                if len(group) > 1 and None not in group.values():
+                    pns = set(group.values())
+                    if len(pns) > 1:
+                        for pn in pns:
+                            alternatives[pn].update(pns - {pn})
+            if _file_digest(file_path) != signature:
+                raise ValueError("文件在读取期间已被修改，请重新选择。")
+            df_renamed.attrs.update(
+                alternatives={pn: sorted(group) for pn, group in alternatives.items()},
+                source=os.path.abspath(file_path), digest=signature, location=table.location,
+                mapping=json.dumps(self.field_mappings, ensure_ascii=False, sort_keys=True),
+            )
             return df_renamed
 
-        except Exception as e:
-            error_type = type(e).__name__
-            error_msg = str(e)
-
-            # 获取友好的错误信息
-            friendly_msg = self.error_messages.get(error_type, self.error_messages['default'])
-
-            # 如果是已知的错误类型，使用预定义的友好消息
-            if error_type in self.error_messages:
-                error_msg = friendly_msg
-            # 否则尝试将技术错误信息转换为友好消息
-            else:
-                if "XLRDError" in error_msg:
-                    error_msg = self.error_messages['XLRDError']
-                elif "EmptyDataError" in error_msg:
-                    error_msg = self.error_messages['EmptyDataError']
-                elif "PermissionError" in error_msg:
-                    error_msg = self.error_messages['PermissionError']
-                elif "encoding" in error_msg.lower():
-                    error_msg = self.error_messages['EncodingError']
-                elif "memory" in error_msg.lower():
-                    error_msg = self.error_messages['MemoryError']
-                elif "Missing optional dependency" in error_msg and "xlrd" in error_msg:
-                    error_msg = "缺少读取Excel所需的库，请安装xlrd库: pip install xlrd>=2.0.1"
-                else:
-                    error_msg = f"{friendly_msg}"
-
-            print(f"BOM文件处理出错: {error_msg}")
-            if hasattr(self, 'update_progress'):
-                self.update_progress(0, error_msg)
-            raise ValueError(error_msg)
+        except Exception as exc:
+            message = self.error_messages.get(type(exc).__name__, str(exc))
+            self.update_progress(0, message)
+            raise ValueError(message) from exc
 
     def set_alternative_map(self, alt_map):
-        """设置物料替代关系映射"""
+        self.configured_alternatives = alt_map
         self.alternative_map = alt_map
 
     def get_material_key(self, pn):
@@ -495,834 +441,239 @@ class BOMComparer:
                 return main_pn
         return pn
 
+    def preview_is_current(self, frame, path):
+        return (frame is not None
+                and frame.attrs.get("source") == os.path.abspath(path)
+                and frame.attrs.get("mapping") == json.dumps(self.field_mappings, ensure_ascii=False, sort_keys=True)
+                and frame.attrs.get("digest") == _file_digest(path))
+
     def compare(self, bom_a, bom_b, is_dataframe=False):
-        """比较两个BOM文件
+        """Compare the two input snapshots. Errors must not appear as successful reports."""
+        self.start_time = datetime.now()
+        self.report_targets = {}
+        self.report_links = {}
+        self.differences = []
+        self.update_progress(5, "准备数据...")
+        if not is_dataframe:
+            bom_a = self.load_bom(bom_a)
+            self.update_progress(20, "基准BOM加载完成")
+            bom_b = self.load_bom(bom_b)
+        self.update_progress(40, "分析BOM数据...")
+        self.alternative_map = {k: list(v) for k, v in self.configured_alternatives.items()}
+        for frame in (bom_a, bom_b):
+            for pn, items in frame.attrs.get("alternatives", {}).items():
+                group = self.alternative_map.setdefault(pn, [])
+                group.extend(item for item in items if item not in group)
 
-        Args:
-            bom_a: 基准BOM文件路径或DataFrame
-            bom_b: 对比BOM文件路径或DataFrame
-            is_dataframe: 如果为True，则bom_a和bom_b是DataFrame，否则是文件路径
+        a, b = _BOMIndex(bom_a), _BOMIndex(bom_b)
+        added = b.refs.keys() - a.refs.keys()
+        removed = a.refs.keys() - b.refs.keys()
+        common = a.refs.keys() & b.refs.keys()
+        added_refs = b.by_ref.keys() - a.by_ref.keys()
+        removed_refs = a.by_ref.keys() - b.by_ref.keys()
+        changed_refs = {r for r in a.by_ref.keys() & b.by_ref.keys() if a.by_ref[r] != b.by_ref[r]}
+        changed_pns = {pn for pn in common if a.refs[pn] != b.refs[pn]}
+        self.update_progress(60, "核对数量、描述和厂商料号...")
 
-        Returns:
-            dict: 包含比较结果的字典
-        """
-        try:
-            # 记录开始时间
-            self.start_time = datetime.now()
-            print(f"比较开始时间: {self.start_time}")
+        # The number entered in the workbook and the number of designators are independent.
+        changes = []
+        differences = []
+        def record(kind, pn, before, after, refs=None, mode="active", hide=False):
+            if hide:
+                before = after = "已隐藏"
+            left, right = a.lines(pn, refs, mode), b.lines(pn, refs, mode)
+            if refs is None and mode == "active":
+                # Keep material-level records searchable by any associated designator.
+                refs = sorted(a.refs.get(pn, set()) | b.refs.get(pn, set()))
+            if mode == "dnp":
+                refs = sorted({ref for index, rows in ((a, left), (b, right))
+                               for number in rows for ref in index.positions[number][1]})
+            ref = (", ".join(refs) if refs else "") or "无位号"
+            differences.append(Difference(kind, ref, pn, before, after,
+                                          left, right))
 
-            # 加载或使用已有的DataFrame
-            self.update_progress(5, "准备数据...")
-
-            if not is_dataframe:
-                # 从文件加载
-                bom_a_df = self.load_bom(bom_a)
-                self.update_progress(20, "基准BOM加载完成")
-
-                bom_b_df = self.load_bom(bom_b)
-                self.update_progress(40, "对比BOM加载完成")
+        def field_change(pn, key, before, after, positions=None):
+            if before == after:
+                return
+            changed_pns.add(pn)
+            where = ""
+            if positions is not None:
+                where = f" [{', '.join(positions) or '无位号'}]"
+            if key == "MPN" and not self.show_mpn_in_report:
+                detail = "厂商料号已变更（按设置隐藏）"
             else:
-                # 直接使用提供的DataFrame
-                bom_a_df = bom_a
-                bom_b_df = bom_b
-                self.update_progress(40, "使用已加载的数据")
+                label = {"MPN": "厂商料号 (MPN)", "Description": "描述", "Quantity": "填报数量"}[key]
+                detail = f"{label} {before} → {after}"
+            record({"Quantity": "数量变化", "Description": "描述变化", "MPN": "厂商料号变化"}[key],
+                   pn, before, after, positions, hide=key == "MPN" and not self.show_mpn_in_report)
+            changes.append((pn, f"{pn}{where}  {detail}"))
 
-            print(f"BOM A 数据行数: {len(bom_a_df)}, 列: {list(bom_a_df.columns)}")
-            print(f"BOM B 数据行数: {len(bom_b_df)}, 列: {list(bom_b_df.columns)}")
+        for pn in sorted(common):
+            field_change(pn, "Quantity", a.quantity(pn), b.quantity(pn))
+            for key in ("Description", "MPN"):
+                field_change(pn, key, _list_values(a.values[key][pn]), _list_values(b.values[key][pn]))
+            if (pn in a.unplaced) != (pn in b.unplaced):
+                changed_pns.add(pn)
+                action = "新增" if pn in b.unplaced else "移除"
+                record(action+"无位号记录", pn, "有" if pn in a.unplaced else "无",
+                       "有" if pn in b.unplaced else "无", ())
+                changes.append((pn, f"{pn}  {action}无位号记录"))
 
-            # 提取A和B中的物料编号和位号信息
-            self.update_progress(50, "分析BOM数据...")
+        # Equal totals or equal global sets may conceal swaps between two rows of the same PN.
+        for pn, refs in sorted(a.by_position.keys() & b.by_position.keys()):
+            left, right = a.by_position[pn, refs], b.by_position[pn, refs]
+            if sorted(left) == sorted(right):
+                continue
+            if a.quantity(pn) == b.quantity(pn) and "Quantity" in bom_a and "Quantity" in bom_b:
+                field_change(pn, "Quantity", _quantity([v[0] for v in left]),
+                             _quantity([v[0] for v in right]), refs)
+            for i, key in enumerate(("Description", "MPN"), 1):
+                if a.values[key][pn] == b.values[key][pn]:
+                    field_change(pn, key, _list_values({v[i] for v in left}),
+                                 _list_values({v[i] for v in right}), refs)
 
-            # 处理位号信息 - 分割位号字符串，创建位号到物料的映射
-            ref_to_pn_a = {}
-            pn_to_refs_a = {}
-            mpn_map_a = {}  # 存储物料号到MPN的映射
-            desc_map_a = {}  # 存储物料号到描述的映射
+        self.update_progress(80, "生成报告...")
+        lines = [
+            "=== BOM对比报告 ===", "", "1. 基本信息",
+            f"基准BOM(A)物料数: {len(a.refs)}", f"基准BOM(A)位号数: {len(a.by_ref)}",
+            f"对比BOM(B)物料数: {len(b.refs)}", f"对比BOM(B)位号数: {len(b.by_ref)}",
+            "", "2. 物料变更汇总", f"新增物料: {len(added)}个", f"移除物料: {len(removed)}个",
+            f"变更物料: {len(changed_pns)}个", "", "3. 位号变更汇总",
+            f"新增位号: {len(added_refs)}个", f"移除位号: {len(removed_refs)}个",
+            f"变更位号: {len(changed_refs)}个", "", "4. 位号变动",
+        ]
+        sources = []
+        for side, frame in (("A", bom_a), ("B", bom_b)):
+            if frame.attrs.get("location"):
+                filename = os.path.basename(frame.attrs.get("source", ""))
+                location = " ".join(frame.attrs["location"].splitlines())
+                sources.append(f"BOM {side} 来源  {filename}  {location}")
+        if a.dnp or b.dnp:
+            sources.append("装配统计不含不贴装行，详见第 8 节。")
+        lines[2:2] = sources
+        targets, links, by_ref = {}, {}, {}
+        def add_detail(text, pn, change=None):
+            # Store an exact row target for double-clicks, including short or punctuated PNs.
+            lines.append("    " + " ".join(text.splitlines()))
+            targets[len(lines)] = pn
+            links[len(lines)] = change or differences[-1]
 
-            for _, row in bom_a_df.iterrows():
-                pn = str(row['P/N']).strip()
-                refs = str(row['Reference']).strip()
-                mpn = str(row.get('MPN', '')).strip()
-                desc = str(row.get('Description', '')).strip()
+        categories = defaultdict(list)
+        for ref in sorted(changed_refs):
+            old, new = a.by_ref[ref], b.by_ref[ref]
+            if len(old) > 1 or len(new) > 1:
+                category = "同位号物料集合变更"
+            elif new <= added:
+                category = "新物料引入"
+            elif old <= removed:
+                category = "物料整合"
+            else:
+                category = "常规替换"
+            categories[category].append(ref)
+        counter = 1
+        for category in ("常规替换", "新物料引入", "物料整合", "同位号物料集合变更"):
+            if not categories[category]:
+                continue
+            lines.append(f"    位号变更[{category}]:")
+            for ref in categories[category]:
+                old = a.options(ref, self.show_mpn_in_report)
+                new = b.options(ref, self.show_mpn_in_report)
+                record("位号换料", "", old, new, (ref,), "ref")
+                lines.append(f"    {counter}.{ref} : {old} → {new}")
+                links[len(lines)] = by_ref[ref] = differences[-1]
+                counter += 1
+        for label, refs, index in (("新增", added_refs, b), ("移除", removed_refs, a)):
+            if refs:
+                lines.append(f"    {label}位号:")
+                for ref in sorted(refs):
+                    value = index.options(ref, self.show_mpn_in_report)
+                    record(label+"位号", "", value if index is a else "", value if index is b else "",
+                           (ref,), "ref")
+                    lines.append(f"    {counter}.{ref} : {value}")
+                    links[len(lines)] = by_ref[ref] = differences[-1]
+                    counter += 1
+        if counter == 1:
+            lines.append("    位号无变动")
 
-                # 存储MPN和描述信息
-                mpn_map_a[pn] = mpn
-                desc_map_a[pn] = desc
+        lines.extend(["", "5. 物料变动"])
+        for label, pns, index in (("新增", added, b), ("移除", removed, a)):
+            if pns:
+                lines.append(f"    {label}物料:")
+                for pn in sorted(pns):
+                    suffix = "无位号" if not index.refs[pn] else f"{len(index.refs[pn])} 个位号"
+                    desc = _list_values(index.values["Description"][pn])
+                    mpns = _list_values(index.values["MPN"][pn])
+                    detail = f"{pn}  {suffix}  填报数量 {index.quantity(pn)}"
+                    if desc != "空白":
+                        detail += f"  描述 {desc}"
+                    if self.show_mpn_in_report and mpns != "空白":
+                        detail += f"  MPN {mpns}"
+                    record(label+"物料", pn, detail if index is a else "", detail if index is b else "")
+                    add_detail(detail, pn)
+        if not added and not removed:
+            lines.append("    无新增或移除物料")
 
-                # 分割位号（C1,C2,C3 或 C1 C2 C3）
-                if ',' in refs:
-                    ref_list = [r.strip() for r in refs.split(',')]
-                else:
-                    ref_list = [r.strip() for r in refs.split()]
+        lines.extend(["", "6. 物料数量变更与属性差异"])
+        for (pn, text), change in zip(changes, differences):
+            add_detail(text, pn, change)
+        if not changes:
+            lines.append("    共有物料的填报数量、描述和厂商料号无变更")
+        lines.extend(["", "7. 各料号位号数量与分配变化"])
+        for pn in sorted(added | removed | changed_pns):
+            old_refs, new_refs = a.refs.get(pn, set()), b.refs.get(pn, set())
+            if old_refs == new_refs:
+                continue
+            link = Difference("位号分配", "", pn, "", "", a.lines(pn), b.lines(pn))
+            add_detail(f"{pn}  位号数量 {len(old_refs)} → {len(new_refs)}", pn, link)
+            for action, refs in (("移除", old_refs - new_refs), ("新增", new_refs - old_refs)):
+                for ref in sorted(refs):
+                    lines.append(f"        {action}位号: {ref} → {pn}")
+                    links[len(lines)] = by_ref[ref]
+        if not added_refs and not removed_refs and not changed_refs:
+            lines.append("    位号分配无变更")
 
-                # 构建映射
-                for ref in ref_list:
-                    if ref and ref.lower() != 'nan':
-                        ref_to_pn_a[ref] = pn
-
-                # 构建物料到位号的映射
-                if pn not in pn_to_refs_a:
-                    pn_to_refs_a[pn] = []
-                pn_to_refs_a[pn].extend([r for r in ref_list if r and r.lower() != 'nan'])
-
-            # 同样处理BOM B
-            ref_to_pn_b = {}
-            pn_to_refs_b = {}
-            mpn_map_b = {}
-            desc_map_b = {}
-
-            for _, row in bom_b_df.iterrows():
-                pn = str(row['P/N']).strip()
-                refs = str(row['Reference']).strip()
-                mpn = str(row.get('MPN', '')).strip()
-                desc = str(row.get('Description', '')).strip()
-
-                mpn_map_b[pn] = mpn
-                desc_map_b[pn] = desc
-
-                if ',' in refs:
-                    ref_list = [r.strip() for r in refs.split(',')]
-                else:
-                    ref_list = [r.strip() for r in refs.split()]
-
-                for ref in ref_list:
-                    if ref and ref.lower() != 'nan':
-                        ref_to_pn_b[ref] = pn
-
-                if pn not in pn_to_refs_b:
-                    pn_to_refs_b[pn] = []
-                pn_to_refs_b[pn].extend([r for r in ref_list if r and r.lower() != 'nan'])
-
-            print(f"BOM A 位号数: {len(ref_to_pn_a)}, 物料数: {len(pn_to_refs_a)}")
-            print(f"BOM B 位号数: {len(ref_to_pn_b)}, 物料数: {len(pn_to_refs_b)}")
-
-            # 分析结果
-            self.update_progress(60, "分析差异...")
-
-            # 1. 物料变更分析
-            pn_added = []    # 在B中新增的物料
-            pn_removed = []  # 从A中移除的物料
-            pn_common = []   # A和B中共有的物料
-
-            for pn in pn_to_refs_a:
-                if pn not in pn_to_refs_b:
-                    pn_removed.append(pn)
-                else:
-                    pn_common.append(pn)
-
-            for pn in pn_to_refs_b:
-                if pn not in pn_to_refs_a:
-                    pn_added.append(pn)
-
-            # 2. 位号变更分析
-            ref_added = []   # 在B中新增的位号
-            ref_removed = [] # 从A中移除的位号
-            ref_changed = [] # 物料变更的位号
-
-            for ref in ref_to_pn_a:
-                if ref not in ref_to_pn_b:
-                    ref_removed.append(ref)
-                elif ref_to_pn_a[ref] != ref_to_pn_b[ref]:
-                    # 检查是否是替代料
-                    pn_a = ref_to_pn_a[ref]
-                    pn_b = ref_to_pn_b[ref]
-
-                    is_alternative = False
-                    # 检查替代料关系
-                    for main_pn, alt_pns in self.alternative_map.items():
-                        if (pn_a == main_pn and pn_b in alt_pns) or (pn_b == main_pn and pn_a in alt_pns):
-                            is_alternative = True
-                            break
-                        # 检查是否都是同一主料的替代料
-                        if pn_a in alt_pns and pn_b in alt_pns:
-                            is_alternative = True
-                            break
-
-                    ref_changed.append((ref, pn_a, pn_b, is_alternative))
-
-            for ref in ref_to_pn_b:
-                if ref not in ref_to_pn_a:
-                    ref_added.append(ref)
-
-            print(f"新增位号: {len(ref_added)}个, 示例: {ref_added[:5] if ref_added else '无'}")
-            print(f"移除位号: {len(ref_removed)}个, 示例: {ref_removed[:5] if ref_removed else '无'}")
-            print(f"变更位号: {len(ref_changed)}个, 示例: {ref_changed[:5] if ref_changed else '无'}")
-
-            # 3. 共有物料位号数量变化分析
-            pn_quantity_changes = []
-
-            # 物料数量变更包含三种情况：
-            # 1. 常规数量变更：物料在A和B中都存在，但数量不同
-            # 2. 物料完全移除：物料在A中存在，但在B中不存在（数量从N变为0）
-            # 3. 物料完全新增：物料在A中不存在，但在B中存在（数量从0变为N）
-
-            # 1. 处理常规数量变更
-            for pn in pn_common:
-                count_a = len(pn_to_refs_a[pn])
-                count_b = len(pn_to_refs_b[pn])
-
-                if count_a != count_b:
-                    pn_quantity_changes.append((pn, count_a, count_b))
-
-            # 2. 处理物料完全移除的情况
-            for pn in pn_removed:
-                count_a = len(pn_to_refs_a[pn])
-                count_b = 0  # 在B中不存在，数量为0
-                pn_quantity_changes.append((pn, count_a, count_b))
-
-            # 3. 处理物料完全新增的情况
-            for pn in pn_added:
-                count_a = 0  # 在A中不存在，数量为0
-                count_b = len(pn_to_refs_b[pn])
-                pn_quantity_changes.append((pn, count_a, count_b))
-
-            # 生成报告
-            self.update_progress(80, "生成报告...")
-
-            result = []
-
-            # 报告标题
-            result.append("=== BOM对比报告 ===")
-            result.append("")
-
-            # 基本信息
-            result.append("1. 基本信息")
-            result.append(f"基准BOM(A)物料数: {len(pn_to_refs_a)}")
-            result.append(f"基准BOM(A)位号数: {len(ref_to_pn_a)}")
-            result.append(f"对比BOM(B)物料数: {len(pn_to_refs_b)}")
-            result.append(f"对比BOM(B)位号数: {len(ref_to_pn_b)}")
-            result.append("")
-
-            # 物料变更汇总
-            result.append("2. 物料变更汇总")
-            result.append(f"新增物料: {len(pn_added)}个")
-            result.append(f"移除物料: {len(pn_removed)}个")
-            result.append(f"变更物料: {len(ref_changed)}个")
-            result.append("")
-
-            # 位号变更汇总
-            result.append("3. 位号变更汇总")
-            result.append(f"新增位号: {len(ref_added)}个")
-            result.append(f"移除位号: {len(ref_removed)}个")
-            result.append(f"变更位号: {len(ref_changed)}个")
-            result.append("")
-
-            # 查找同一位号物料替换的情况
-            replaced_refs = set()
-
-            # 查找同一位号上的替换情况：移除了一个物料并新增了另一个物料
-            for ref, pn_a, pn_b, is_alt in ref_changed:
-                replaced_refs.add(ref)
-
-            # 位号变动详情
-            result.append("4. 位号变动")
-
-            # 位号变动计数器（统一所有类型的位号变动）
-            position_change_counter = 1
-
-            # 初始化变更类型字典，确保它在任何情况下都存在
-            changes_by_type = {
-                "[常规替换]": [],
-                "[新物料引入]": [],
-                "[物料整合]": []
-            }
-
-            # 1. 物料变更部分（原4.物料变更详情）
-            if ref_changed:
-                # 按原物料号分组
-                changes_by_pn = {}
-                for ref, pn_a, pn_b, is_alt in ref_changed:
-                    key = (pn_a, pn_b, is_alt)
-                    if key not in changes_by_pn:
-                        changes_by_pn[key] = []
-                    changes_by_pn[key].append(ref)
-
-                # 分类变更类型
-                changes_by_type = {
-                    "[常规替换]": [],
-                    "[新物料引入]": [],
-                    "[物料整合]": []
-                }
-
-                # 输出分组信息
-                for (pn_a, pn_b, is_alt), refs in sorted(changes_by_pn.items()):
-                    mpn_a_info = f" (MPN: {mpn_map_a.get(pn_a, '')})" if self.show_mpn_in_report else ""
-                    mpn_b_info = f" (MPN: {mpn_map_b.get(pn_b, '')})" if self.show_mpn_in_report else ""
-
-                    alt_info = " [替代料]" if is_alt else ""
-
-                    # 判断变更类型
-                    change_type = ""
-
-                    # 检查物料A是否在B中完全被移除（没有出现在任何其他位号）
-                    pn_a_completely_removed = pn_a not in pn_to_refs_b
-
-                    # 检查物料B是否是完全新增的（在A中不存在）
-                    pn_b_completely_new = pn_b not in pn_to_refs_a
-
-                    if not pn_a_completely_removed and not pn_b_completely_new:
-                        # 情况1: 两个物料在BOM中都保留 - 只是位号上的调整
-                        change_type = "[常规替换]"
-                    elif pn_a_completely_removed and not pn_b_completely_new:
-                        # 物料A被完全移除，物料B已存在于A中
-                        change_type = "[物料整合]"
+        if a.dnp or b.dnp:
+            lines.extend(["", "8. 不贴装（DNP）与装配状态变更"])
+            for side, index in (("A", a), ("B", b)):
+                row_count = sum(len(group) for group in index.dnp_rows.values())
+                ref_count = sum(bool(r) for r in index.dnp)
+                lines.append(f"BOM {side} 不贴装行数: {row_count}，不贴装位号数: {ref_count}")
+            initial = len(lines)
+            for ref in sorted(a.dnp.keys() | b.dnp.keys()):
+                materials = a.dnp.get(ref, set()) | b.dnp.get(ref, set())
+                # Include the actual replacement when a different PN is fitted at the same reference.
+                if ref:
+                    materials |= a.by_ref.get(ref, set()) | b.by_ref.get(ref, set())
+                for pn in sorted(materials):
+                    before, after = a.assembly_state(ref, pn), b.assembly_state(ref, pn)
+                    if before != after:
+                        record("贴装状态", pn, before, after, (ref,), "state")
+                        add_detail(f"{ref or '无位号'}  {pn or '料号空白'}  {before} → {after}", pn)
+            for pn in sorted(a.dnp_rows.keys() & b.dnp_rows.keys()):
+                left, right = a.dnp_rows[pn], b.dnp_rows[pn]
+                for i, label in enumerate(("填报数量", "描述", "厂商料号 (MPN)")):
+                    if i == 0:
+                        before, after = (_quantity([row[i] for row in group]) for group in (left, right))
                     else:
-                        # 情况2和3: 物料B是新增的(无论物料A是否完全移除)
-                        change_type = "[新物料引入]"
+                        before, after = (_list_values({row[i] for row in group}) for group in (left, right))
+                    if before != after:
+                        record("不贴装"+("数量", "描述", "厂商料号")[i], pn, before, after,
+                               mode="dnp", hide=i == 2 and not self.show_mpn_in_report)
+                        change = f"{before} → {after}" if i != 2 or self.show_mpn_in_report else "已变更（按设置隐藏）"
+                        add_detail(f"{pn or '料号空白'}  不贴装{label} {change}", pn)
+            if len(lines) == initial:
+                lines.append("    无不贴装差异")
+
+        self.differences = differences
+        self.end_time = datetime.now()
+        elapsed = (self.end_time - self.start_time).total_seconds()
+        timing = ["=== 处理时间统计 ===", f"开始时间: {self.start_time:%Y-%m-%d %H:%M:%S}",
+                  f"结束时间: {self.end_time:%Y-%m-%d %H:%M:%S}", f"总耗时: {elapsed:.2f}秒", ""]
+        self.report_links = {n + len(timing): link for n, link in links.items()}
+        self.report_targets = {n + len(timing): pn for n, pn in targets.items()}
+        self.update_progress(100, "处理完成")
+        return "\n".join(timing + lines)
 
-                    # 存储变更信息，包含该变更涉及的位号、物料和变更类型
-                    changes_by_type[change_type].append((refs, pn_a, pn_b, mpn_a_info, mpn_b_info, alt_info))
-
-                # 按变更类型显示
-                first_type = True
-                for change_type, changes in changes_by_type.items():
-                    if changes:
-                        # 在不同类型之间添加空行（第一个类型前不添加）
-                        if not first_type:
-                            result.append("")
-                        first_type = False
-
-                        result.append(f"    位号变更{change_type}:")
-                        for refs, pn_a, pn_b, mpn_a_info, mpn_b_info, alt_info in changes:
-                            for ref in sorted(refs):
-                                # 检查是否有替代料
-                                alt_a_info = ""
-                                alt_b_info = ""
-
-                                # 找到A料号的替代料
-                                if pn_a in self.alternative_map:
-                                    alt_pns_a = self.alternative_map[pn_a]
-                                    if alt_pns_a:
-                                        alt_a_info = f" [替代料: {', '.join(alt_pns_a)}]"
-
-                                # 找到B料号的替代料
-                                if pn_b in self.alternative_map:
-                                    alt_pns_b = self.alternative_map[pn_b]
-                                    if alt_pns_b:
-                                        alt_b_info = f" [替代料: {', '.join(alt_pns_b)}]"
-
-                                result.append(f"    {position_change_counter}.{ref} : {pn_a}{mpn_a_info}{alt_a_info} → {pn_b}{mpn_b_info}{alt_b_info}")
-                                position_change_counter += 1
-
-            # 新增位号部分前添加空行（仅当有位号变更且有新增位号时）
-            has_changes = any(changes for changes in changes_by_type.values())
-            if has_changes and ref_added:
-                result.append("")
-
-            # 2. 新增位号部分（原6.位号变动的新增位号部分）
-            if ref_added:
-                # 首先按照物料的不同状态分组
-                new_refs_with_new_material = []  # 新增位号对应新增物料
-                new_refs_with_existing_material = []  # 新增位号对应原有物料
-
-                for ref in sorted(ref_added):
-                    pn = ref_to_pn_b.get(ref, "未知")
-                    if pn not in pn_to_refs_a:
-                        new_refs_with_new_material.append((ref, pn))
-                    else:
-                        new_refs_with_existing_material.append((ref, pn))
-
-                # 先显示新增位号对应新增物料的情况
-                if new_refs_with_new_material:
-                    result.append("    新增位号[对应新增物料]:")
-                    for ref, pn in sorted(new_refs_with_new_material):
-                        mpn_info = f" (MPN: {mpn_map_b.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        # 检查是否有替代料
-                        alt_info = ""
-                        alt_pns = []
-                        for main_pn, alt_pn_list in self.alternative_map.items():
-                            if pn == main_pn:
-                                # 当前料号是主料号，查找其所有替代料
-                                alt_pns = alt_pn_list
-                                break
-                            elif pn in alt_pn_list:
-                                # 当前料号是替代料，找到主料号和其他替代料
-                                alt_pns = [main_pn] + [p for p in alt_pn_list if p != pn]
-                                break
-
-                        # 如果有替代料，添加替代料信息
-                        if alt_pns:
-                            alt_info = " [替代料: " + ", ".join(alt_pns) + "]"
-
-                        result.append(f"    {position_change_counter}.{ref} : {pn}{mpn_info}{alt_info}")
-                        position_change_counter += 1
-
-                # 增加一个空行，使子分类之间有间隔
-                if new_refs_with_new_material and new_refs_with_existing_material:
-                    result.append("")
-
-                # 再显示新增位号对应原有物料的情况
-                if new_refs_with_existing_material:
-                    result.append("    新增位号[对应原有物料]:")
-                    for ref, pn in sorted(new_refs_with_existing_material):
-                        mpn_info = f" (MPN: {mpn_map_b.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        # 检查是否有替代料
-                        alt_info = ""
-                        alt_pns = []
-                        for main_pn, alt_pn_list in self.alternative_map.items():
-                            if pn == main_pn:
-                                # 当前料号是主料号，查找其所有替代料
-                                alt_pns = alt_pn_list
-                                break
-                            elif pn in alt_pn_list:
-                                # 当前料号是替代料，找到主料号和其他替代料
-                                alt_pns = [main_pn] + [p for p in alt_pn_list if p != pn]
-                                break
-
-                        # 如果有替代料，添加替代料信息
-                        if alt_pns:
-                            alt_info = " [替代料: " + ", ".join(alt_pns) + "]"
-
-                        result.append(f"    {position_change_counter}.{ref} : {pn}{mpn_info}{alt_info}")
-                        position_change_counter += 1
-
-            # 增加一个空行，使子分类之间有间隔
-            if ref_added and ref_removed:
-                result.append("")
-
-            # 3. 移除位号部分（原6.位号变动的移除位号部分）
-            if ref_removed:
-                # 首先按照物料的不同状态分组
-                removed_refs_with_removed_material = []  # 移除位号对应物料移除
-                removed_refs_with_remaining_material = []  # 移除位号对应物料仍保留
-
-                for ref in sorted(ref_removed):
-                    pn = ref_to_pn_a.get(ref, "未知")
-                    if pn not in pn_to_refs_b:
-                        removed_refs_with_removed_material.append((ref, pn))
-                    else:
-                        removed_refs_with_remaining_material.append((ref, pn))
-
-                # 先显示移除位号对应物料移除的情况
-                if removed_refs_with_removed_material:
-                    result.append("    移除位号[对应物料移除]:")
-                    for ref, pn in sorted(removed_refs_with_removed_material):
-                        mpn_info = f" (MPN: {mpn_map_a.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        # 检查是否有替代料
-                        alt_info = ""
-                        alt_pns = []
-                        for main_pn, alt_pn_list in self.alternative_map.items():
-                            if pn == main_pn:
-                                # 当前料号是主料号，查找其所有替代料
-                                alt_pns = alt_pn_list
-                                break
-                            elif pn in alt_pn_list:
-                                # 当前料号是替代料，找到主料号和其他替代料
-                                alt_pns = [main_pn] + [p for p in alt_pn_list if p != pn]
-                                break
-
-                        # 如果有替代料，添加替代料信息
-                        if alt_pns:
-                            alt_info = " [替代料: " + ", ".join(alt_pns) + "]"
-
-                        result.append(f"    {position_change_counter}.{ref} : {pn}{mpn_info}{alt_info}")
-                        position_change_counter += 1
-
-                # 增加一个空行，使子分类之间有间隔
-                if removed_refs_with_removed_material and removed_refs_with_remaining_material:
-                    result.append("")
-
-                # 再显示移除位号对应物料仍保留的情况
-                if removed_refs_with_remaining_material:
-                    result.append("    移除位号[对应物料仍保留]:")
-                    for ref, pn in sorted(removed_refs_with_remaining_material):
-                        mpn_info = f" (MPN: {mpn_map_a.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        # 检查是否有替代料
-                        alt_info = ""
-                        alt_pns = []
-                        for main_pn, alt_pn_list in self.alternative_map.items():
-                            if pn == main_pn:
-                                # 当前料号是主料号，查找其所有替代料
-                                alt_pns = alt_pn_list
-                                break
-                            elif pn in alt_pn_list:
-                                # 当前料号是替代料，找到主料号和其他替代料
-                                alt_pns = [main_pn] + [p for p in alt_pn_list if p != pn]
-                                break
-
-                        # 如果有替代料，添加替代料信息
-                        if alt_pns:
-                            alt_info = " [替代料: " + ", ".join(alt_pns) + "]"
-
-                        result.append(f"    {position_change_counter}.{ref} : {pn}{mpn_info}{alt_info}")
-                        position_change_counter += 1
-
-            result.append("")
-
-            # 过滤掉已经在变更中报告过的位号
-            filtered_pn_added = []
-            for pn in pn_added:
-                # 检查该物料的所有位号是否都已经在变更中报告过
-                refs = set(pn_to_refs_b[pn])
-                if not all(ref in replaced_refs for ref in refs):
-                    filtered_pn_added.append(pn)
-
-            filtered_pn_removed = []
-            for pn in pn_removed:
-                # 检查该物料的所有位号是否都已经在变更中报告过
-                refs = set(pn_to_refs_a[pn])
-                if not all(ref in replaced_refs for ref in refs):
-                    filtered_pn_removed.append(pn)
-
-            # 详细变更信息
-            # 物料变动（新增物料和移除物料）
-            if filtered_pn_added or filtered_pn_removed:
-                result.append("5. 物料变动")
-
-                # 物料变动计数器
-                material_change_counter = 1
-
-                # 1. 新增物料部分
-                if filtered_pn_added:
-                    result.append("    新增物料:")
-                    for pn in sorted(filtered_pn_added):
-                        # 过滤掉已经报告的位号
-                        all_refs = set(pn_to_refs_b[pn])
-                        unreported_refs = [r for r in all_refs if r not in replaced_refs]
-
-                        if not unreported_refs:
-                            continue
-
-                        mpn_info = f" (MPN: {mpn_map_b.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        for ref in sorted(unreported_refs):
-                            result.append(f"    {material_change_counter}.{pn}{mpn_info} : {ref}")
-                            material_change_counter += 1
-
-                # 增加一个空行，使分类之间有间隔
-                if filtered_pn_added and filtered_pn_removed:
-                    result.append("")
-
-                # 2. 移除物料部分
-                if filtered_pn_removed:
-                    result.append("    移除物料:")
-                    for pn in sorted(filtered_pn_removed):
-                        # 过滤掉已经报告的位号
-                        all_refs = set(pn_to_refs_a[pn])
-                        unreported_refs = [r for r in all_refs if r not in replaced_refs]
-
-                        if not unreported_refs:
-                            continue
-
-                        mpn_info = f" (MPN: {mpn_map_a.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                        for ref in sorted(unreported_refs):
-                            result.append(f"    {material_change_counter}.{pn}{mpn_info} : {ref}")
-                            material_change_counter += 1
-
-                result.append("")
-
-            # 数量变更
-            if pn_quantity_changes:
-                result.append("6. 物料数量变更")
-
-                # 数量变更计数器
-                quantity_change_counter = 1
-
-                # 自定义排序函数，按变更类型分组排序
-                # 排序优先级：
-                # 1. 完全移除的物料（count_b=0）
-                # 2. 完全新增的物料（count_a=0）
-                # 3. 数量增加的物料（count_b>count_a）
-                # 4. 数量减少的物料（count_b<count_a）
-                # 每组内按物料号字典序排序
-                def sort_key(item):
-                    pn, count_a, count_b = item
-                    if count_b == 0:  # 完全移除
-                        return 0, pn  # 第一组：完全移除的物料
-                    elif count_a == 0:  # 完全新增
-                        return 1, pn  # 第二组：完全新增的物料
-                    elif count_b > count_a:  # 数量增加
-                        return 2, pn  # 第三组：数量增加的物料
-                    else:  # 数量减少
-                        return 3, pn  # 第四组：数量减少的物料
-
-                # 按变更类型分组排序
-                sorted_changes = sorted(pn_quantity_changes, key=sort_key)
-                total_changes = len(sorted_changes)
-
-                # 记录前一个项目的类型，用于在类型变化时添加空行和类型标识
-                prev_type = None
-
-                # 遍历排序后的物料数量变更
-                for i, (pn, count_a, count_b) in enumerate(sorted_changes):
-                    # 确定当前项目的类型和对应的标识文本
-                    if count_b == 0:
-                        current_type = "removed"
-                        type_label = "    【物料完全移除】"
-                    elif count_a == 0:
-                        current_type = "added"
-                        type_label = "    【物料完全新增】"
-                    elif count_b > count_a:
-                        current_type = "increased"
-                        type_label = "    【物料数量增加】"
-                    else:
-                        current_type = "decreased"
-                        type_label = "    【物料数量减少】"
-
-                    # 处理类型变化和类型标识的显示
-                    if prev_type is None:
-                        # 第一个类型，添加类型标识
-                        result.append(type_label)
-                    elif prev_type != current_type:
-                        # 类型发生变化，添加空行和新类型标识
-                        result.append("")
-                        result.append(type_label)
-
-                    # 更新前一个类型
-                    prev_type = current_type
-
-                    # 生成差异描述文本
-                    change = count_b - count_a
-                    if count_b == 0:  # 物料完全移除的情况
-                        direction = "移除"
-                        difference_text = "完全移除"
-                    elif count_a == 0:  # 物料完全新增的情况
-                        direction = "新增"
-                        difference_text = "完全新增"
-                    else:
-                        direction = "增加" if change > 0 else "减少"
-                        difference_text = f"{direction}{abs(change)}"
-
-                    # 根据情况选择正确的MPN信息源
-                    # 对于新增物料，使用B中的MPN信息；对于其他情况，使用A中的MPN信息
-                    if count_a == 0:  # 完全新增的物料
-                        mpn_info = f" (MPN: {mpn_map_b.get(pn, '')})" if self.show_mpn_in_report else ""
-                    else:
-                        mpn_info = f" (MPN: {mpn_map_a.get(pn, '')})" if self.show_mpn_in_report else ""
-
-                    # 添加主数量变更信息行
-                    result.append(f"    {quantity_change_counter}.{pn}{mpn_info} : {count_a} → {count_b} (差异: {difference_text})")
-
-                    # 获取位号差异：添加的位号和移除的位号
-                    refs_a_set = set(pn_to_refs_a.get(pn, []))
-                    refs_b_set = set(pn_to_refs_b.get(pn, []))
-
-                    added_refs = refs_b_set - refs_a_set
-                    removed_refs = refs_a_set - refs_b_set
-
-                    # 显示移除的位号（所有类型都可能有）
-                    if removed_refs:
-                        for ref in sorted(removed_refs):
-                            result.append(f"\t移除位号: {ref} → {pn}{mpn_info}")
-
-                    # 显示新增的位号（只有当物料没有完全移除时才显示）
-                    if added_refs and count_b > 0:
-                        for ref in sorted(added_refs):
-                            result.append(f"\t新增位号: {ref} → {pn}{mpn_info}")
-
-                    # 添加项目间的空行分隔（只在同一类型内的项目之间添加）
-                    if i < total_changes - 1:  # 不是最后一项
-                        next_pn, next_count_a, next_count_b = sorted_changes[i + 1]
-
-                        # 确定下一项的类型
-                        if next_count_b == 0:
-                            next_type = "removed"
-                        elif next_count_a == 0:
-                            next_type = "added"
-                        elif next_count_b > next_count_a:
-                            next_type = "increased"
-                        else:
-                            next_type = "decreased"
-
-                        # 仅当下一项与当前项类型相同时，添加空行
-                        if current_type == next_type:
-                            result.append("")
-
-                    # 递增计数器
-                    quantity_change_counter += 1
-
-            # 记录结束时间
-            self.end_time = datetime.now()
-            processing_time = self.end_time - self.start_time
-
-            # 添加处理时间信息到报告开头
-            time_info = [
-                "=== 处理时间统计 ===",
-                f"开始时间: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}",
-                f"结束时间: {self.end_time.strftime('%Y-%m-%d %H:%M:%S')}",
-                f"总耗时: {processing_time.total_seconds():.2f}秒\n"
-            ]
-
-            result = time_info + result
-
-            self.update_progress(100, "处理完成")
-            return "\n".join(result)
-
-        except Exception as e:
-            trace = traceback.format_exc()
-            return f"生成对比报告时出错:\n{str(e)}\n\n详细错误信息:\n{trace}"
-
-    def create_bom_table(self, parent_frame, is_bom_a=True):
-        """创建BOM数据显示表格"""
-        # 创建表格框架
-        table_frame = ttk.Frame(parent_frame)
-        table_frame.pack(fill="both", expand=True, padx=3, pady=3)  # 从5减小到3
-
-        # 创建表头 - 初始不指定列，将在加载数据时动态设置
-        columns = []
-
-        # 创建Treeview组件
-        tree_height = 6 if getattr(getattr(self, 'root', None), 'embedded', False) else 8
-        tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=tree_height)  # 设置为browse模式，确保单击选择功能正常
-
-        # 确保树视图的样式设置正确，支持选择高亮
-        style = ttk.Style()
-        style.configure("Treeview",
-                        background="#ffffff",  # 正常背景色
-                        fieldbackground="#ffffff",  # 字段背景色
-                        foreground="#000000")  # 前景色（文字颜色）
-
-        # 配置选中项的样式
-        style.map("Treeview",
-                  background=[("selected", "#0078d7")],  # 选中项的背景色
-                  foreground=[("selected", "#ffffff")])  # 选中项的文字颜色
-
-        # 绑定单击事件
-        tree.bind('<<TreeviewSelect>>', lambda event: self.comparer.on_tree_select(event, tree, is_bom_a))
-
-        # 绑定双击事件 - 用于搜索结果
-        tree.bind('<Double-1>', lambda event: self.comparer.on_tree_double_click(event, tree, is_bom_a))
-
-        # 创建滚动条
-        scrollbar_y = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
-        scrollbar_x = ttk.Scrollbar(table_frame, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=scrollbar_y.set, xscrollcommand=scrollbar_x.set)
-
-        # 放置表格和滚动条
-        scrollbar_y.pack(side="right", fill="y")
-        scrollbar_x.pack(side="bottom", fill="x")
-        tree.pack(side="left", fill="both", expand=True)
-
-        # 保存引用
-        if is_bom_a:
-            self.bom_a_tree = tree
-            self.bom_a_xscroll = scrollbar_x
-            self.bom_a_yscroll = scrollbar_y
-        else:
-            self.bom_b_tree = tree
-            self.bom_b_xscroll = scrollbar_x
-            self.bom_b_yscroll = scrollbar_y
-
-        return tree
-
-    def on_tree_select(self, event, tree, is_bom_a):
-        """处理树视图选择事件"""
-        selected_items = tree.selection()
-        if not selected_items:
-            return
-
-        # 获取选中的项
-        item = selected_items[0]
-        values = tree.item(item, 'values')
-
-        # 获取P/N列索引
-        pn_col_idx = 1  # 默认值
-        column_headers = tree.cget('columns')
-        for i, col in enumerate(column_headers):
-            header_text = tree.heading(col, 'text')
-            if header_text and ('型号' in header_text or 'P/N' in header_text):
-                pn_col_idx = i
-                break
-
-        if len(values) > pn_col_idx:
-            pn = values[pn_col_idx]
-            if pn:
-                # 在单击选择模式下，我们不触发自定义高亮，保留系统默认的蓝色高亮
-                # 用户必须双击才会触发黄色高亮并清除选择
-                pass
-                # 原来的代码：self.highlight_material_in_both_trees(pn)
-
-    def on_tree_double_click(self, event, tree, is_bom_a):
-        """处理树视图双击事件"""
-        item = tree.identify('item', event.x, event.y)
-        if not item:
-            return
-
-        values = tree.item(item, 'values')
-
-        # 获取P/N列索引
-        pn_col_idx = 1  # 默认值
-        column_headers = tree.cget('columns')
-        for i, col in enumerate(column_headers):
-            header_text = tree.heading(col, 'text')
-            if header_text and ('型号' in header_text or 'P/N' in header_text):
-                pn_col_idx = i
-                break
-
-        if len(values) > pn_col_idx:
-            pn = values[pn_col_idx]
-            if pn:
-                # 先清除所有树视图的选择状态，避免同时存在蓝色选择和黄色高亮
-                if hasattr(self, 'bom_a_tree'):
-                    self.bom_a_tree.selection_remove(self.bom_a_tree.selection())
-                if hasattr(self, 'bom_b_tree'):
-                    self.bom_b_tree.selection_remove(self.bom_b_tree.selection())
-
-                # 在结果文本区域中搜索该型号
-                self.search_in_results(pn)
-
-                # 使用自定义高亮（黄色背景）
-                self.highlight_material_in_both_trees(pn)
-
-    def search_in_results(self, search_text):
-        """在结果文本区域中搜索并滚动到相关位置"""
-        # 获取父窗口中的结果文本框
-        if not self.parent_window or not hasattr(self.parent_window, 'result_text') or not search_text:
-            return
-
-        # 使用父窗口的结果文本框
-        result_text = self.parent_window.result_text
-
-        # 清除之前的所有标记
-        result_text.tag_remove('found', '1.0', tk.END)
-
-        # 重置搜索位置
-        start_pos = '1.0'
-
-        # 搜索文本
-        count = 0
-        while True:
-            start_pos = result_text.search(search_text, start_pos, stopindex=tk.END, nocase=True)
-            if not start_pos:
-                break
-
-            end_pos = f"{start_pos}+{len(search_text)}c"
-            # 添加标记
-            result_text.tag_add('found', start_pos, end_pos)
-            # 更新下一次搜索的起始位置
-            start_pos = end_pos
-            count += 1
-
-        # 配置标记样式 - 黄色背景突出显示
-        result_text.tag_configure('found', background='yellow', foreground='black')
-
-        # 滚动到第一个匹配处
-        if count > 0:
-            # 获取第一个带有'found'标记的位置
-            first_match = result_text.tag_nextrange('found', '1.0')
-            if first_match:
-                result_text.see(first_match[0])
-                # 将焦点放在文本区域
-                result_text.focus_set()
-
-    def highlight_material_in_both_trees(self, pn):
-        """在两个BOM树中高亮显示指定物料编号的行"""
-        print(f"在两个BOM树中高亮显示物料: {pn}")
-
-        # 确保父窗口存在
-        if not self.parent_window:
-            return False
-
-        # 让父窗口来执行高亮逻辑
-        if hasattr(self.parent_window, 'highlight_material_in_both_trees'):
-            return self.parent_window.highlight_material_in_both_trees(pn)
-
-        return False
 
 class BOMComparerGUI:
     def __init__(self, root):
@@ -1388,6 +739,9 @@ class BOMComparerGUI:
 
         # 创建BOM比较器实例，传入root作为父窗口
         self.comparer = BOMComparer(parent_window=self.root)
+        self.compare_thread = None
+        self.sources = {}
+        self.report_content = ""
 
         # 设置进度回调
         self.comparer.set_progress_callback(self.update_progress)
@@ -1763,7 +1117,7 @@ class BOMComparerGUI:
         self.file_a_entry = ttk.Entry(file_grid)
         self.file_a_entry.grid(row=0, column=1, padx=1, pady=2, sticky="ew")
 
-        browse_a_button = ttk.Button(file_grid, text="浏览", command=self.select_file_a, width=5)
+        self.browse_a = browse_a_button = ttk.Button(file_grid, text="浏览", command=self.select_file_a, width=5)
         browse_a_button.grid(row=0, column=2, padx=(1, 10), pady=2)
 
         # 对比BOM文件选择 - 右半部分
@@ -1771,7 +1125,7 @@ class BOMComparerGUI:
         self.file_b_entry = ttk.Entry(file_grid)
         self.file_b_entry.grid(row=0, column=4, padx=1, pady=2, sticky="ew")
 
-        browse_b_button = ttk.Button(file_grid, text="浏览", command=self.select_file_b, width=5)
+        self.browse_b = browse_b_button = ttk.Button(file_grid, text="浏览", command=self.select_file_b, width=5)
         browse_b_button.grid(row=0, column=5, padx=(1, 0), pady=2)
 
         # 使列可伸缩 - 两个输入框都可以伸缩
@@ -1779,7 +1133,7 @@ class BOMComparerGUI:
         file_grid.columnconfigure(4, weight=1)
 
         # 添加BOM数据显示区域 - 增加高度
-        data_card = ttk.LabelFrame(main_container, text="BOM数据")
+        data_card = ttk.Frame(main_container)
         data_card.pack(fill="both", expand=True, pady=1)  # 从2减小到1
         data_card.configure(padding=1)  # 从2减小到1
 
@@ -1792,7 +1146,7 @@ class BOMComparerGUI:
         top_frame = ttk.Frame(main_paned)
 
         # 创建垂直分栏
-        self.paned_window = ttk.PanedWindow(top_frame, orient=tk.VERTICAL)
+        self.paned_window = ttk.PanedWindow(top_frame, orient=tk.HORIZONTAL)
         self.paned_window.pack(fill="both", expand=True)
 
         # BOM A 数据显示区域
@@ -1816,7 +1170,9 @@ class BOMComparerGUI:
         bottom_frame = ttk.Frame(main_paned)
 
         # 设置表格同步滚动
-        self.setup_synchronized_scrolling()
+        self.sources = {side: SourceView(getattr(self, f"bom_{side}_frame"),
+                                         getattr(self, f"bom_{side}_tree"), self._find_part)
+                        for side in ("a", "b")}
 
         # 操作按钮框架
         button_card = ttk.Frame(bottom_frame)
@@ -1846,15 +1202,20 @@ class BOMComparerGUI:
         # 右侧辅助按钮
         right_buttons = ttk.Frame(actions_frame)
         right_buttons.pack(side="right")
+        self.save_button.configure(state="disabled")
+        self.sync_scroll = tk.BooleanVar(self.root, True)
+        ttk.Checkbutton(right_buttons, text="同步滚动", variable=self.sync_scroll).pack(side="left", padx=8)
+        self._sync_sources()
+        ttk.Label(right_buttons, text="单击定位源行  ·  双击看详情  ·  Ctrl+C 复制", foreground="#536980").pack(side="right")
 
         # 结果显示区域
-        result_card = ttk.LabelFrame(bottom_frame, text="对比结果")
-        result_card.pack(fill="both", expand=True, pady=1)  # 从2减小到1
-        result_card.configure(padding=3)  # 从5减小到3
-
-        # 调整文本区域的内部填充
-        result_inner = ttk.Frame(result_card)
-        result_inner.pack(fill="both", expand=True, padx=2, pady=1)  # 减小内边距
+        self.tabs = ttk.Notebook(bottom_frame)
+        self.tabs.pack(fill="both", expand=True, pady=2)
+        self.detail = DifferenceView(self.tabs, self._locate)
+        self.tabs.add(self.detail, text="  差异明细  ")
+        result_inner = ttk.Frame(self.tabs)
+        self.tabs.add(result_inner, text="  完整报告  ")
+        self.tabs.bind("<<NotebookTabChanged>>", self._report_tab)
 
         # 使用ScrolledText显示结果，设置现代感的外观
         self.result_text = scrolledtext.ScrolledText(
@@ -1886,11 +1247,12 @@ class BOMComparerGUI:
 1. 使用"浏览"按钮选择基准BOM和对比BOM文件
 2. 点击"开始对比"按钮开始分析
 3. 分析结果会显示在此区域
-4. 可通过"保存结果"按钮将结果导出为文本文件
+4. 单击差异定位源行，双击查看详情。保存结果可选择 TXT 或 Excel。
 
 祝您使用愉快！
 """
         self.result_text.insert(tk.END, welcome_text)
+        self.result_text.config(state="disabled")
 
         # 添加文本标签的悬停效果
         hover_buttons = [self.compare_button, self.save_button, self.settings_button]
@@ -1901,41 +1263,51 @@ class BOMComparerGUI:
             button.bind("<Enter>", self.on_button_hover)
             button.bind("<Leave>", self.on_button_leave)
 
-        # 进度显示卡片
-        progress_card = ttk.LabelFrame(main_container, text="进度")
-        progress_card.pack(fill="x", pady=3)  # 减小外部间距
-        progress_card.configure(padding=5)  # 减小内边距
-
-        # 进度条内部框架
-        progress_inner = ttk.Frame(progress_card)
-        progress_inner.pack(fill="x", padx=5, pady=3)  # 减小内边距
-
-        # 进度条 - 使用标准进度条
+        footer = ttk.Frame(main_container)
+        footer.pack(fill="x", pady=3, before=data_card, side="bottom")
         self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(progress_inner, variable=self.progress_var, maximum=100)
-        self.progress_bar.pack(fill="x", padx=2)  # 减小内边距
+        self.progress_bar = ttk.Progressbar(footer, variable=self.progress_var, maximum=100, length=120)
+        self.progress_bar.pack(side="right", padx=4)
+        self.progress_percent = ttk.Label(footer, text="0%")
+        self.progress_percent.pack(side="right", padx=4)
+        self.status_var = tk.StringVar(value="选择 A 和 B，确认预览后开始对比")
+        self.progress_text = ttk.Label(footer, textvariable=self.status_var, foreground="#405C76")
+        self.progress_text.pack(side="left", fill="x", expand=True)
+        for entry in (self.file_a_entry, self.file_b_entry):
+            var = tk.StringVar(entry)
+            entry.configure(textvariable=var)
+            entry.path_var = var
+            var.trace_add("write", self._path_changed)
 
-        # 进度文本和百分比显示
-        progress_text_frame = ttk.Frame(progress_inner)
-        progress_text_frame.pack(fill="x", padx=2, pady=(2, 0))  # 减小内边距
+    def _path_changed(self, *_):
+        if self.report_content:
+            self._clear_report()
+            self.status_var.set("路径已变更，请重新对比")
 
-        self.progress_text = ttk.Label(progress_text_frame, text="就绪", foreground="#666666")
-        self.progress_text.pack(side="left")
+    def _locate(self, change):
+        for side, source in self.sources.items():
+            lines = () if change is None else (change.left if side == "a" else change.right)
+            source.locate(lines, clear=change is None)
 
-        self.progress_percent = ttk.Label(progress_text_frame, text="0%", foreground="#666666")
-        self.progress_percent.pack(side="right")
+    def _find_part(self, pn):
+        if self.report_content:
+            self.tabs.select(self.detail)
+            self.detail.search(pn)
 
-        # 状态栏
-        self.status_var = tk.StringVar()
-        self.status_var.set("就绪")
-        status_bar = ttk.Label(self.root, textvariable=self.status_var, foreground="#434343", anchor="w")
-        status_bar.pack(fill="x", side="bottom", padx=20, pady=5)
+    def _report_tab(self, *_):
+        if self.tabs.index("current") == 1 and self.report_content and not self.result_text.get("1.0", "1.1"):
+            self.result_text.config(state="normal")
+            self.result_text.insert("1.0", self.report_content)
+            if len(self.report_content) < 80000:
+                self.highlight_text()
+            self.result_text.config(state="disabled")
+            self.result_text.see("1.0")
 
     def _set_embedded_compare_sash(self):
         try:
             total_height = self.main_paned.winfo_height()
             if total_height > 200:
-                self.main_paned.sashpos(0, int(total_height * 0.58))
+                self.main_paned.sashpos(0, int(total_height * 0.40))
         except Exception:
             pass
 
@@ -1960,182 +1332,115 @@ class BOMComparerGUI:
                 event.widget.configure(bg="#e6e6e6")
 
     def select_file_a(self):
-        """选择基准BOM文件"""
-        file_path = filedialog.askopenfilename(
-            title="选择基准BOM文件",
-            filetypes=[("Excel文件", "*.xlsx;*.xls"), ("所有文件", "*.*")],
-            initialdir=self.last_dir
-        )
-        if file_path:
-            self.file_a_entry.delete(0, tk.END)
-            self.file_a_entry.insert(0, file_path)
-            self.last_dir = os.path.dirname(file_path)
-
-            try:
-                self.update_progress(0, "加载BOM A文件...")
-                # 加载BOM数据并显示在表格中
-                bom_data = self.comparer.load_bom(file_path)
-
-                # 清空已有数据和列
-                for item in self.bom_a_tree.get_children():
-                    self.bom_a_tree.delete(item)
-
-                # 重新配置列 - 动态创建以匹配原始数据
-                columns = list(bom_data.columns)
-
-                # 更新表格列配置
-                self.bom_a_tree.configure(columns=columns)
-
-                # 清除所有表头
-                for col in self.bom_a_tree["columns"]:
-                    self.bom_a_tree.heading(col, text="")
-
-                # 设置新的表头
-                for col in columns:
-                    self.bom_a_tree.heading(col, text=col)
-                    # 预设列宽 - 根据列名长度设置初始宽度，为Item和Quantity列设置较小的宽度
-                    if col == 'Item' or col == 'Quantity':
-                        width = 80  # 为Item和Quantity列设置固定宽度
-                    else:
-                        width = max(100, tk_font.Font().measure(str(col)) + 20)
-                    self.bom_a_tree.column(col, width=width, anchor="center", stretch=True, minwidth=80)
-
-                # 添加数据到表格 - 使用循环分批添加，避免大文件导致的卡顿
-                total_rows = len(bom_data)
-                batch_size = 200
-                batches = (total_rows + batch_size - 1) // batch_size  # 计算需要多少批
-
-                for batch in range(batches):
-                    start_idx = batch * batch_size
-                    end_idx = min((batch + 1) * batch_size, total_rows)
-                    batch_data = bom_data.iloc[start_idx:end_idx]
-
-                    for i, row in batch_data.iterrows():
-                        values = [str(row.get(col, "")) for col in columns]
-                        # 交替行颜色样式
-                        tag = 'evenrow' if i % 2 == 0 else 'oddrow'
-                        self.bom_a_tree.insert("", "end", values=values, tags=(tag,))
-
-                    # 更新进度
-                    progress = int((batch + 1) / batches * 100)
-                    self.update_progress(progress, f"加载BOM A文件... ({end_idx}/{total_rows})")
-
-                    # 允许GUI刷新
-                    self.root.update_idletasks()
-
-                # 优化列宽
-                self.comparer.optimize_column_widths(self.bom_a_tree, bom_data, columns)
-
-                # 保存BOM数据
-                self.comparer.bom_a = bom_data
-
-                # 如果两个BOM都已加载，同步列宽
-                if hasattr(self.comparer, 'bom_b') and self.comparer.bom_b is not None:
-                    self.sync_column_widths()
-
-                self.update_progress(100, "BOM A文件加载完成")
-
-            except Exception as e:
-                error_message = str(e)
-                # 用户取消选择不显示为错误
-                if "用户取消了" in error_message:
-                    self.update_progress(0, "用户取消了操作")
-                    return
-
-                self.show_error(f"加载BOM A文件失败: {error_message}")
-                traceback.print_exc()
-
-                # 重置进度条
-                self.update_progress(0)
+        self._select_file("a")
 
     def select_file_b(self):
-        """选择对比BOM文件"""
-        file_path = filedialog.askopenfilename(
-            title="选择对比BOM文件",
-            filetypes=[("Excel文件", "*.xlsx;*.xls"), ("所有文件", "*.*")],
-            initialdir=self.last_dir
+        self._select_file("b")
+
+    def _clear_report(self):
+        self.report_content = ""
+        self.detail.set_data(None)
+        self.tabs.select(self.detail)
+        self.comparer.differences = []
+        self.result_text.config(state="normal")
+        self.result_text.delete(1.0, tk.END)
+        self.result_text.config(state="disabled")
+        self.save_button.config(state="disabled")
+        self.comparer.report_targets = {}
+        self.comparer.report_links = {}
+        self.progress_var.set(0)
+        self.progress_percent.config(text="0%")
+
+    def _select_file(self, side):
+        if self.compare_thread and self.compare_thread.is_alive():
+            return
+        path = filedialog.askopenfilename(
+            title="选择基准BOM文件" if side == "a" else "选择对比BOM文件",
+            filetypes=FILE_TYPES, initialdir=self.last_dir,
         )
-        if file_path:
-            self.file_b_entry.delete(0, tk.END)
-            self.file_b_entry.insert(0, file_path)
-            self.last_dir = os.path.dirname(file_path)
-
-            try:
-                self.update_progress(0, "加载BOM B文件...")
-                # 加载BOM数据并显示在表格中
-                bom_data = self.comparer.load_bom(file_path)
-
-                # 清空已有数据和列
-                for item in self.bom_b_tree.get_children():
-                    self.bom_b_tree.delete(item)
-
-                # 重新配置列 - 动态创建以匹配原始数据
-                columns = list(bom_data.columns)
-
-                # 更新表格列配置
-                self.bom_b_tree.configure(columns=columns)
-
-                # 清除所有表头
-                for col in self.bom_b_tree["columns"]:
-                    self.bom_b_tree.heading(col, text="")
-
-                # 设置新的表头
-                for col in columns:
-                    self.bom_b_tree.heading(col, text=col)
-                    # 预设列宽 - 根据列名长度设置初始宽度，为Item和Quantity列设置较小的宽度
-                    if col == 'Item' or col == 'Quantity':
-                        width = 80  # 为Item和Quantity列设置固定宽度
-                    else:
-                        width = max(100, tk_font.Font().measure(str(col)) + 20)
-                    self.bom_b_tree.column(col, width=width, anchor="center", stretch=True, minwidth=80)
-
-                # 添加数据到表格 - 使用循环分批添加，避免大文件导致的卡顿
-                total_rows = len(bom_data)
-                batch_size = 200
-                batches = (total_rows + batch_size - 1) // batch_size  # 计算需要多少批
-
-                for batch in range(batches):
-                    start_idx = batch * batch_size
-                    end_idx = min((batch + 1) * batch_size, total_rows)
-                    batch_data = bom_data.iloc[start_idx:end_idx]
-
-                    for i, row in batch_data.iterrows():
-                        values = [str(row.get(col, "")) for col in columns]
-                        # 交替行颜色样式
-                        tag = 'evenrow' if i % 2 == 0 else 'oddrow'
-                        self.bom_b_tree.insert("", "end", values=values, tags=(tag,))
-
-                    # 更新进度
-                    progress = int((batch + 1) / batches * 100)
-                    self.update_progress(progress, f"加载BOM B文件... ({end_idx}/{total_rows})")
-
-                    # 允许GUI刷新
-                    self.root.update_idletasks()
-
-                # 优化列宽
-                self.comparer.optimize_column_widths(self.bom_b_tree, bom_data, columns)
-
-                # 保存BOM数据
-                self.comparer.bom_b = bom_data
-
-                # 如果两个BOM都已加载，同步列宽
-                if hasattr(self.comparer, 'bom_a') and self.comparer.bom_a is not None:
-                    self.sync_column_widths()
-
-                self.update_progress(100, "BOM B文件加载完成")
-
-            except Exception as e:
-                error_message = str(e)
-                # 用户取消选择不显示为错误
-                if "用户取消了" in error_message:
-                    self.update_progress(0, "用户取消了操作")
-                    return
-
-                self.show_error(f"加载BOM B文件失败: {error_message}")
-                traceback.print_exc()
-
-                # 重置进度条
+        if not path:
+            return
+        try:
+            from bom_toolbox_core.import_preview import choose_options
+            options = choose_options(self.root, path, self.comparer.import_mapping())
+            if options is None:
+                return
+            self._load_preview(side, path, options)
+            self.last_dir = os.path.dirname(path)
+        except Exception as exc:
+            if "用户取消了" in str(exc):
+                self.update_progress(0, "用户取消了操作")
+            else:
                 self.update_progress(0)
+                self.show_error(f"加载BOM {side.upper()}文件失败: {exc}")
+
+    def _load_preview(self, side, path, options=None):
+        """Read successfully before replacing either the prior path or the preview."""
+        self.update_progress(0, f"加载BOM {side.upper()}文件...")
+        # Selections live on each accepted snapshot. Refreshes can reuse that side's
+        # choices for the same file only, even if both sides refer to one workbook.
+        previous = getattr(self.comparer, f"bom_{side}")
+        if options is None and previous is not None and previous.attrs.get("source") == os.path.abspath(path):
+            options = deepcopy(previous.attrs.get("import_options"))
+        if options is not None and "columns" in options and hasattr(self, "sources"):
+            # Confirmed mappings need no Tk dialog. The worker receives plain data only.
+            reader = BOMComparer()
+            reader.field_mappings = deepcopy(self.comparer.field_mappings)
+            frame = run_job(self.root, f"正在载入 BOM {side.upper()}…",
+                            lambda: reader.load_bom(path, options=options))
+        else:
+            frame = self.comparer.load_bom(path, options=options)
+        tree = getattr(self, f"bom_{side}_tree")
+        entry = getattr(self, f"file_{side}_entry")
+        self._clear_report()
+        tree.delete(*tree.get_children())
+        flags = _dnp_flags(frame)
+        preview = frame
+        if any(flags):
+            # Keep the original row and status text. The derived label is for preview only.
+            label = "装配判定"
+            while label in frame:
+                label += "*"
+            preview = frame.copy(deep=False)
+            preview.insert(0, label, ["不贴装" if flag else "贴装" for flag in flags])
+            tree.tag_configure("dnp", foreground="#9A4A08")
+        columns = list(preview.columns)
+        tree.configure(displaycolumns="#all")
+        tree.configure(columns=columns)
+        # Bring identifying columns into view even on compact displays.
+        primary = [c for c in ("P/N", "Reference", "Quantity") if c in columns]
+        tree.configure(displaycolumns=primary + [c for c in columns if c not in primary])
+        font = tk_font.Font()
+        for name in columns:
+            width = 80 if name in ("Item", "Quantity") else max(100, font.measure(name) + 20)
+            tree.heading(name, text=name)
+            tree.column(name, width=width, anchor="center", stretch=True, minwidth=80)
+        if hasattr(self, "sources"):
+            self.sources[side].set_data(preview, flags, frame.attrs["source_rows"])
+            title = ("基准 A" if side == "a" else "对比 B") + "  ·  " + frame.attrs["sheet"]
+            getattr(self, f"bom_{side}_frame").configure(text=title)
+        else:
+            for i, row in enumerate(preview.itertuples(index=False, name=None)):
+                tree.insert("", "end", values=[str(v) for v in row])
+        self.comparer.optimize_column_widths(tree, preview, columns)
+        setattr(self.comparer, f"bom_{side}", frame)
+        if self.comparer.mapping_changed and self.save_config_to_file():
+            self.comparer.mapping_changed = False
+        entry.delete(0, tk.END)
+        entry.insert(0, path)
+        if self.comparer.bom_a is not None and self.comparer.bom_b is not None:
+            self.sync_column_widths()
+        extra = f"，不贴装 {sum(flags)} 行" if any(flags) else ""
+        self.update_progress(100, f"BOM {side.upper()} 已读取{frame.attrs['location']}{extra}")
+
+    def _refresh_previews(self, file_a, file_b):
+        # Mapping dialogs must run in the Tk thread. Pass immutable snapshots to the worker.
+        for side, path in (("a", file_a), ("b", file_b)):
+            frame = getattr(self.comparer, f"bom_{side}")
+            if not run_job(getattr(self, "root", None), "正在核对文件是否变化…",
+                           lambda: self.comparer.preview_is_current(frame, path)):
+                self._load_preview(side, path)
+        return self.comparer.bom_a, self.comparer.bom_b
 
     def sync_column_widths(self):
         """同步两个BOM表格的列宽，以便更好地对比"""
@@ -2180,17 +1485,21 @@ class BOMComparerGUI:
 
     def update_progress(self, progress, message=""):
         """更新进度显示"""
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, self.update_progress, progress, message)
+            return
         self.progress_var.set(progress)
         self.progress_percent.config(text=f"{int(progress)}%")
 
         if message:
-            self.progress_text.config(text=message)
             self.status_var.set(message)
         self.root.update_idletasks()
 
     def start_compare(self):
         """开始比较两个BOM文件"""
-        # 获取文件路径
+        if self.compare_thread and self.compare_thread.is_alive():
+            return
+        self._clear_report()
         file_a = self.file_a_entry.get().strip()
         file_b = self.file_b_entry.get().strip()
 
@@ -2205,51 +1514,34 @@ class BOMComparerGUI:
         # 禁用按钮，防止重复点击
         self.compare_button["state"] = "disabled"
 
-        # 清空之前的结果
-        self.result_text.config(state="normal")
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.config(state="disabled")
-
-        # 重置进度条
-        self.progress_var.set(0)
-
-        # 显示进度条
-        self.progress_bar.pack(fill="x", pady=5)
-
-        # 显示"比较中"的状态
-        self.status_var.set("比较中...")
-        self.progress_text.config(text="比较中...")
-
-        # 在单独的线程中执行比较操作，以避免阻塞GUI
-        self.compare_thread = threading.Thread(target=self.run_compare)
-        self.compare_thread.daemon = True  # 设置为守护线程，这样主程序退出时线程也会结束
+        try:
+            snapshots = self._refresh_previews(file_a, file_b)
+        except Exception as exc:
+            self.compare_button.config(state="normal")
+            if "用户取消了" in str(exc):
+                self.update_progress(0, "用户取消了操作")
+            else:
+                self.show_error(f"刷新预览失败，已停止比对：{exc}")
+            return
+        for button in (self.browse_a, self.browse_b, self.settings_button):
+            button.config(state="disabled")
+        self.update_progress(0, "比较中...")
+        self.file_a_entry.configure(state="readonly")
+        self.file_b_entry.configure(state="readonly")
+        self.compare_thread = threading.Thread(target=self.run_compare, args=snapshots, daemon=True)
         self.compare_thread.start()
 
-    def run_compare(self):
-        """在单独的线程中执行比较操作"""
+    def _finish_compare(self):
+        for button in (self.browse_a, self.browse_b, self.settings_button):
+            button.config(state="normal")
+        self.file_a_entry.configure(state="normal")
+        self.file_b_entry.configure(state="normal")
+        self.compare_button.config(state="normal")
+
+    def run_compare(self, bom_a, bom_b):
+        """Compare the exact snapshots displayed in the preview."""
         try:
-            # 获取文件路径
-            file_a = self.file_a_entry.get().strip()
-            file_b = self.file_b_entry.get().strip()
-
-            # 输出调试信息
-            print(f"开始比较文件: \nA: {file_a}\nB: {file_b}")
-
-            # 检查是否已经有加载好的BOM数据
-            if hasattr(self.comparer, 'bom_a') and hasattr(self.comparer, 'bom_b') and \
-               self.comparer.bom_a is not None and self.comparer.bom_b is not None:
-                # 使用已加载的数据进行比较
-                print("使用已加载的数据进行比较...")
-                print(f"BOM A 数据行数: {len(self.comparer.bom_a)}")
-                print(f"BOM B 数据行数: {len(self.comparer.bom_b)}")
-                self.update_progress(10, "使用已加载的数据进行比较...")
-                result = self.comparer.compare(self.comparer.bom_a, self.comparer.bom_b, is_dataframe=True)
-            else:
-                # 从文件加载数据进行比较
-                print("从文件加载数据进行比较...")
-                self.update_progress(10, "从文件加载数据...")
-                result = self.comparer.compare(file_a, file_b)
-
+            result = self.comparer.compare(bom_a, bom_b, is_dataframe=True)
             # 检查结果是否为空
             if not result or len(result.strip()) == 0:
                 error_message = "比较结果为空，请检查BOM文件是否有内容"
@@ -2258,8 +1550,7 @@ class BOMComparerGUI:
                 return
 
             print(f"比较完成，结果长度: {len(result)}")
-            # 输出结果的前100个字符，帮助调试
-            print(f"结果预览: {result[:100]}...")
+
 
             # 在主线程中显示结果
             self.root.after(0, lambda: self.show_result(result))
@@ -2272,52 +1563,16 @@ class BOMComparerGUI:
             self.root.after(0, lambda: self.show_error(error_message))
         finally:
             # 恢复按钮状态
-            self.root.after(0, lambda: self.compare_button.config(state="normal"))
+            self.root.after(0, self._finish_compare)
 
     def show_result(self, result):
-        """显示比较结果"""
-        # 确保文本控件处于可编辑状态
-        self.result_text.config(state="normal")
-
-        # 清除旧内容并插入新结果
-        self.result_text.delete(1.0, tk.END)
-
-        # 打印调试信息
-        print(f"显示结果，长度: {len(result)}")
-        print(f"结果包含新增位号信息: {'新增位号' in result}")
-        print(f"结果包含移除位号信息: {'移除位号' in result}")
-
-        if not result:
-            self.result_text.insert(tk.END, "未生成有效的比较结果，请检查输入文件")
-            self.status_var.set("比较失败")
-            self.progress_text.config(text="处理失败")
-            self.result_text.config(state="disabled")
-            return
-
-        self.result_text.insert(tk.END, result)
-
-        # 更新状态显示
-        self.status_var.set("对比完成")
-        self.progress_text.config(text="处理完成")
-
-        # 为不同部分设置不同的文本颜色
-        self.highlight_text()
-
-        # 滚动到顶部
-        self.result_text.see("1.0")
-
-        # 保持文本可见但禁止编辑
-        self.result_text.config(state="disabled")
-
-        # 重新启用按钮
-        self.compare_button.config(state=tk.NORMAL)
+        self.report_content = result
+        self.detail.set_data(self.comparer.differences)
+        self.tabs.select(self.detail)
         self.save_button.config(state=tk.NORMAL)
-
-        # 在可点击文本的末尾添加换行，避免后续文本还是可点击的
-        self.result_text.insert(tk.END, "\n", "normal")
-
-        # 同步两个表格的列宽以便更好地比较
-        self.sync_column_widths()
+        total = len(self.comparer.differences)
+        a, b = len(self.comparer.bom_a), len(self.comparer.bom_b)
+        self.update_progress(100, f"已比对 A {a:,} 行、B {b:,} 行  ·  {total:,} 条差异  ·  保存结果包含全部记录")
 
     def highlight_text(self):
         """为报告中的不同部分应用不同颜色"""
@@ -2382,7 +1637,6 @@ class BOMComparerGUI:
     def show_error(self, error_message):
         """显示错误信息"""
         self.status_var.set("对比失败")
-        self.progress_text.config(text="处理失败")
 
         # 使用现代风格的错误对话框
         error_window = tk.Toplevel(self.root)
@@ -2409,7 +1663,7 @@ class BOMComparerGUI:
         error_window.configure(bg="white")
 
         # 设置模态
-        error_window.transient(self.root)
+        error_window.transient(self.root.winfo_toplevel())
         error_window.grab_set()
 
         # 错误图标和标题
@@ -2452,7 +1706,7 @@ class BOMComparerGUI:
 
         # 重新启用按钮
         self.compare_button.config(state=tk.NORMAL)
-        self.save_button.config(state=tk.NORMAL)
+        self.save_button.config(state=tk.NORMAL if self.result_text.get("1.0", "end").strip() else tk.DISABLED)
 
     def _generate_default_filename(self):
         """生成默认的保存文件名"""
@@ -2472,7 +1726,7 @@ class BOMComparerGUI:
 
     def save_result(self):
         """保存对比结果"""
-        content = self.result_text.get(1.0, tk.END)
+        content = self.report_content
         if not content.strip():
             messagebox.showinfo("提示", "没有可保存的结果")
             return
@@ -2491,13 +1745,14 @@ class BOMComparerGUI:
 
         if file_path:
             try:
-                # 检查选择的文件类型
+                for frame in (self.comparer.bom_a, self.comparer.bom_b):
+                    if frame is not None and frame.attrs.get("source") and Path(file_path).resolve() == Path(frame.attrs["source"]).resolve():
+                        raise ValueError("报告不能覆盖输入 BOM，请更换保存文件名。")
                 if file_path.lower().endswith('.xlsx'):
                     self.save_as_excel(file_path, content)
                 else:
-                    # 原有的保存为文本文件的代码
-                    with open(file_path, 'w', encoding='utf-8') as f:
-                        f.write(content)
+                    run_job(self.root, "正在写入并回读 TXT 报告…",
+                            lambda: write_text_report(file_path, content))
                     self.status_var.set(f"结果已保存至: {file_path}")
                     # 现代成功消息
                     messagebox.showinfo("成功", "对比结果已成功保存到文件")
@@ -2512,57 +1767,9 @@ class BOMComparerGUI:
             content (str): 对比结果文本内容
         """
         try:
-            # 需要导入pandas库
-            import pandas as pd
-            # 引用全局os和subprocess模块
-            global os, subprocess
-
-            # 创建Excel写入器
-            with pd.ExcelWriter(file_path, engine='openpyxl') as writer:
-                # 将文本内容按行分割
-                lines = content.strip().split('\n')
-
-                # 创建数据列表，用于存储行数据
-                data = []
-
-                # 当前处理的部分标题
-                current_section = ""
-
-                # 处理每一行
-                for line in lines:
-                    # 跳过空行
-                    if not line.strip():
-                        # 添加空行
-                        data.append({"内容": ""})
-                        continue
-
-                    # 检查是否为标题行（通常是以===或者大标题样式显示的）
-                    if line.startswith('==') or line.startswith('--') or line.endswith('==') or line.endswith('--'):
-                        continue
-
-                    # 检查是否为分节标题
-                    if line.startswith('【') and line.endswith('】'):
-                        # 添加一个空行，使标题与上下内容分开
-                        if data and data[-1]["内容"] != "":
-                            data.append({"内容": ""})
-
-                        current_section = line
-                        data.append({"内容": line})
-                    # 正常内容行
-                    else:
-                        data.append({"内容": line})
-
-                # 创建DataFrame并写入Excel
-                df = pd.DataFrame(data)
-                df.to_excel(writer, sheet_name="BOM对比结果", index=False)
-
-                # 获取工作表并调整列宽
-                workbook = writer.book
-                worksheet = writer.sheets['BOM对比结果']
-
-                # 设置列宽 - 只有一列，所以设置A列宽度
-                worksheet.column_dimensions['A'].width = 100
-
+            items = getattr(getattr(self, "comparer", None), "differences", ())
+            run_job(getattr(self, "root", None), "正在写入并回读 Excel 报告…",
+                    lambda: write_report(file_path, content, items))
             self.status_var.set(f"结果已保存至Excel文件: {file_path}")
             messagebox.showinfo("成功", "对比结果已成功保存为Excel文件")
 
@@ -2577,8 +1784,6 @@ class BOMComparerGUI:
                     else:  # Linux
                         subprocess.call(['xdg-open', file_path])
 
-        except ImportError:
-            messagebox.showerror("错误", "保存为Excel需要安装pandas库。请使用pip install pandas进行安装。")
         except Exception as e:
             messagebox.showerror("错误", f"保存Excel文件时出错: {str(e)}")
 
@@ -2676,7 +1881,7 @@ class BOMComparerGUI:
         help_window.configure(bg="white")
 
         # 设置模态
-        help_window.transient(self.root)
+        help_window.transient(self.root.winfo_toplevel())
         help_window.grab_set()
 
         # 窗口居中显示
@@ -2703,7 +1908,7 @@ class BOMComparerGUI:
 基本步骤:
 1. 选择基准BOM(A)和对比BOM(B)文件
    - 使用"浏览"按钮选择Excel格式的BOM文件
-   - 支持的格式: .xlsx, .xls
+   - 支持的格式: .xlsx, .xls, .xlsm, .csv, .tsv
 
 2. 点击"开始对比"按钮
    - 系统将自动分析两个文件的差异
@@ -2716,20 +1921,22 @@ class BOMComparerGUI:
      • 物料变更汇总 - 新增、移除和数量变更的物料
      • 位号变动详情 - 新增、移除和变更的位号
      • 位号变更 - 按不同类型分类显示([常规替换]、[新物料替换]、[物料整合])
-     • 数量变更 - 物料数量变化及关联位号
+     • 填报数量、描述及厂商料号变更，含无位号物料
+     • 独立统计每个料号对应的位号数量和增减明细
+     • 不贴装行在预览中保留，单独报告状态变化，不参与装配计数和替代推断
 
 4. 保存结果(可选)
-   - 点击"保存结果"将分析报告保存为文本文件
+   - 点击"保存结果"将分析报告保存为文本或 Excel 文件
 
 报告格式说明:
 • 使用"→"箭头标识变更前后的状态
-• 位号变更按三种类型分类显示
+• 同一位号对应多个料号时比较整组料号，调整行序不算变更
 • 各分类之间添加空行提高可读性
-• 物料数量变更显示变更前后的数量和关联位号
+• 同料号的填报数量按表内数值汇总，位号数量按去重后的位号统计
 
 设置选项:
 • 在报告中显示物料料号(MPN) - 控制是否在报告中显示制造商料号
-• 替代料合并显示 - 同一位号的多个替代料在一行中显示
+• 隐藏厂商料号后仍提示变更，报告不显示其具体值
 
 注意事项:
 • 程序支持自动识别BOM文件的表头，但需保证基本字段齐全
@@ -2815,7 +2022,7 @@ class BOMComparerGUI:
             dialog_height = 500
 
         settings_window.resizable(True, True)
-        settings_window.transient(self.root)  # 设置为主窗口的子窗口
+        settings_window.transient(self.root.winfo_toplevel())  # 设置为主窗口的子窗口
         settings_window.grab_set()  # 模态窗口
 
         # 居中显示
@@ -2873,6 +2080,8 @@ class BOMComparerGUI:
                 ttk.Label(field_frame, text="料号", foreground="#777").grid(row=0, column=2, sticky="w")
             elif field == 'Reference':
                 ttk.Label(field_frame, text="位号", foreground="#777").grid(row=0, column=2, sticky="w")
+            elif field == 'Quantity':
+                ttk.Label(field_frame, text="数量", foreground="#777").grid(row=0, column=2, sticky="w")
             elif field == 'Description':
                 ttk.Label(field_frame, text="描述", foreground="#777").grid(row=0, column=2, sticky="w")
             elif field == 'MPN':
@@ -2941,6 +2150,7 @@ class BOMComparerGUI:
                     'Item': ['Item', 'item', '序号', 'Number'],
                     'P/N': ['P/N', '料号', '物料编码', '物料编号', 'Part Number', '型号'],
                     'Reference': ['Reference', 'Ref', 'ref', '位号'],
+                    'Quantity': ['Quantity', 'QTY', '数量', '用量'],
                     'Description': ['Description', '描述', '物料描述'],
                     'MPN': ['Manufacturer P/N', 'MPN', '制造商料号', '厂家料号', '生产商料号']
                 }
@@ -2951,6 +2161,8 @@ class BOMComparerGUI:
 
         # 保存MPN显示设置
         self.comparer.show_mpn_in_report = self.show_mpn_var.get()
+        self._clear_report()
+        self.status_var.set("设置已更新，请重新对比")
 
         # 保存到配置文件
         self.save_config_to_file()
@@ -2964,6 +2176,7 @@ class BOMComparerGUI:
             'Item': ['Item', 'item', '序号', 'Number'],
             'P/N': ['P/N', '料号', '物料编码', '物料编号', 'Part Number', '型号'],
             'Reference': ['Reference', 'Ref', 'ref', '位号'],
+            'Quantity': ['Quantity', 'QTY', '数量', '用量'],
             'Description': ['Description', '描述', '物料描述'],
             'MPN': ['Manufacturer P/N', 'MPN', '制造商料号', '厂家料号', '生产商料号']
         }
@@ -3012,7 +2225,7 @@ class BOMComparerGUI:
             # 设置字段映射
             if "field_mappings" in config_data:
                 # 定义有效的字段列表
-                valid_fields = ['Item', 'P/N', 'Reference', 'Description', 'MPN']
+                valid_fields = ['Item', 'P/N', 'Reference', 'Quantity', 'Description', 'MPN']
                 new_field_mappings = {}
 
                 # 处理配置文件中的字段映射
@@ -3088,7 +2301,7 @@ class BOMComparerGUI:
             # 如果包含字段映射
             if "field_mappings" in config_data:
                 # 定义有效的字段列表
-                valid_fields = ['Item', 'P/N', 'Reference', 'Description', 'MPN']
+                valid_fields = ['Item', 'P/N', 'Reference', 'Quantity', 'Description', 'MPN']
                 new_field_mappings = {}
 
                 # 处理配置文件中的字段映射
@@ -3133,12 +2346,6 @@ class BOMComparerGUI:
                   background=[("selected", "#0078d7")],  # 选中项的背景色
                   foreground=[("selected", "#ffffff")])  # 选中项的文字颜色
 
-        # 绑定单击事件
-        tree.bind('<<TreeviewSelect>>', lambda event: self.comparer.on_tree_select(event, tree, is_bom_a))
-
-        # 绑定双击事件 - 用于搜索结果
-        tree.bind('<Double-1>', lambda event: self.comparer.on_tree_double_click(event, tree, is_bom_a))
-
         # 创建滚动条
         scrollbar_y = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
         scrollbar_x = ttk.Scrollbar(table_frame, orient="horizontal", command=tree.xview)
@@ -3161,1024 +2368,31 @@ class BOMComparerGUI:
 
         return tree
 
-    def is_valid_reference(self, ref):
-        """检查是否为有效位号（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        # 在A中查找该位号
-        for _, row in self.comparer.bom_a.iterrows():
-            refs = str(row.get('Reference', ''))
-            if ref in refs.split(',') or ref in refs.split():
-                return True
-
-        # 在B中查找该位号
-        for _, row in self.comparer.bom_b.iterrows():
-            refs = str(row.get('Reference', ''))
-            if ref in refs.split(',') or ref in refs.split():
-                return True
-
-        return False
-
-    def is_valid_pn(self, pn):
-        """检查是否为有效料号（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        # 打印调试信息
-        print(f"检查料号是否有效: {pn}")
-
-        # 在A中查找该料号，使用精确匹配
-        found_a = (self.comparer.bom_a['P/N'].astype(str) == pn).any()
-        if not found_a:
-            # 如果精确匹配失败，尝试模糊匹配
-            found_a = self.comparer.bom_a['P/N'].astype(str).str.contains(pn, regex=False).any()
-
-        # 在B中查找该料号，使用精确匹配
-        found_b = (self.comparer.bom_b['P/N'].astype(str) == pn).any()
-        if not found_b:
-            # 如果精确匹配失败，尝试模糊匹配
-            found_b = self.comparer.bom_b['P/N'].astype(str).str.contains(pn, regex=False).any()
-
-        result = found_a or found_b
-        print(f"料号{pn}在BOM中{'存在' if result else '不存在'}")
-        return result
-
-    def is_valid_mpn(self, mpn):
-        """检查是否为有效MPN（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        if 'MPN' not in self.comparer.bom_a.columns or 'MPN' not in self.comparer.bom_b.columns:
-            return False
-
-        # 在A中查找该MPN
-        found_a = self.comparer.bom_a['MPN'].astype(str).str.contains(mpn, na=False).any()
-        # 在B中查找该MPN
-        found_b = self.comparer.bom_b['MPN'].astype(str).str.contains(mpn, na=False).any()
-
-        return found_a or found_b
-
     def on_result_double_click(self, event):
-        """处理结果文本区域的双击事件，在BOM数据区高亮显示对应位号或物料的数据行"""
-        # 确保BOM数据已加载
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b') or \
-           self.comparer.bom_a is None or self.comparer.bom_b is None:
-            self.show_error("请先加载BOM文件")
-            return
-
-        # 先清除之前的高亮显示
-        self.clear_tree_highlights()
-
-        # 清除所有树视图的选择状态，避免同时存在蓝色选择和黄色高亮
-        if hasattr(self, 'bom_a_tree'):
-            self.bom_a_tree.selection_remove(self.bom_a_tree.selection())
-        if hasattr(self, 'bom_b_tree'):
-            self.bom_b_tree.selection_remove(self.bom_b_tree.selection())
-
-        # 获取光标位置的行和列
         index = self.result_text.index(f"@{event.x},{event.y}")
-        line_info = index.split(".")
-        line_num = int(line_info[0])
-        col = int(line_info[1])
+        change = self.comparer.report_links.get(int(index.split(".")[0]))
+        if change:
+            self._locate(change)
+            return "break"
+
+    def _sync_sources(self):
+        # Only user-initiated scrolling is mirrored. Linked rows can be on different pages.
+        def scroll(tree, other, axis, *args):
+            getattr(tree, axis)(*args)
+            if self.sync_scroll.get():
+                getattr(other, axis)(*args)
+
+        def wheel(event, tree, other):
+            scroll(tree, other, "yview", "scroll", -2 if event.delta > 0 else 2, "units")
+            return "break"
+
+        for side, second in (("a", "b"), ("b", "a")):
+            tree, other = self.sources[side].tree, self.sources[second].tree
+            for axis in ("x", "y"):
+                bar = getattr(self, f"bom_{side}_{axis}scroll")
+                bar.configure(command=lambda *args, t=tree, o=other, a=axis: scroll(t, o, a+"view", *args))
+            tree.bind("<MouseWheel>", lambda e, t=tree, o=other: wheel(e, t, o))
 
-        # 获取当前行的文本
-        line_start = f"{line_num}.0"
-        line_end = f"{line_num}.end"
-        line_text = self.result_text.get(line_start, line_end)
-
-        print(f"双击的行文本: {line_text}")
-        print(f"双击的位置: 行={line_num}, 列={col}")
-
-        # 检查是否为新增、移除或变更位号的行
-        is_added_ref = "新增:" in line_text or "新增位号:" in line_text
-        is_removed_ref = "移除:" in line_text or "移除位号:" in line_text
-        is_changed_ref = "变更:" in line_text
-        is_positions = "位号:" in line_text  # 位号列表行
-        is_alternative = "替代料:" in line_text or "替代物料:" in line_text  # 替代料行
-
-        # 查找位号、物料编码、型号等信息
-        # 尝试匹配位号模式 (XX123, R123, C123, U123等)
-        ref_pattern = r'([A-Z]{1,2}\d+)'
-        pn_pattern = r'(MPE\d+|[A-Z0-9]{5,})'  # 匹配料号，特别处理MPE开头的料号
-        mpn_pattern = r'(RC\d+[A-Z0-9\-]+|GRM\d+[A-Z0-9\-]+|SY\d+[A-Z0-9\-]+|UM\d+[A-Z0-9\-]+|ME\d+[A-Z0-9\-]+)'  # 匹配MPN
-
-        found_ref = None
-        found_pn = None
-        found_mpn = None
-
-        # 特殊处理替代料行 - 高亮双击的特定料号
-        if is_alternative:
-            print("检测到替代料行")
-            # 提取所有料号
-            pn_matches = re.findall(pn_pattern, line_text)
-
-            # 查找最接近光标位置的料号
-            closest_pn = None
-            min_distance = float('inf')
-
-            for pn in pn_matches:
-                if self.is_valid_pn(pn):
-                    # 查找料号在文本中的位置
-                    start_idx = line_text.find(pn)
-                    if start_idx != -1:
-                        # 计算与光标的距离
-                        distance = abs(start_idx - col)
-                        print(f"料号: {pn}, 位置: {start_idx}, 距离光标: {distance}")
-                        if distance < min_distance:
-                            min_distance = distance
-                            closest_pn = pn
-
-            # 如果找到了最接近的料号，使用它
-            if closest_pn and min_distance < 15:  # 使用稍大的距离阈值
-                found_pn = closest_pn
-                print(f"在替代料行中找到最接近光标的料号: {found_pn}, 距离: {min_distance}")
-
-                # 直接高亮这个料号
-                self.clear_tree_highlights()  # 确保清除之前的高亮
-
-                # 直接在A树和B树中查找并高亮这个料号
-                found_in_a = False
-                found_in_b = False
-
-                # 获取所有行
-                for item in self.bom_a_tree.get_children():
-                    values = self.bom_a_tree.item(item, 'values')
-                    columns = self.bom_a_tree['columns']
-
-                    # 查找物料编号列
-                    pn_col_idx = -1
-                    for i, col in enumerate(columns):
-                        if col == 'P/N':
-                            pn_col_idx = i
-                            break
-
-                    # 如果找到了物料编号列
-                    if pn_col_idx >= 0 and pn_col_idx < len(values):
-                        cell_value = str(values[pn_col_idx]).strip()
-
-                        # 精确匹配料号
-                        if cell_value == found_pn:
-                            # 高亮显示
-                            tag_name = f"material_highlight_bom_a_{item}_{found_pn}"
-                            if not hasattr(self, 'highlight_tags'):
-                                self.highlight_tags = set()
-                            self.highlight_tags.add(tag_name)
-                            self.bom_a_tree.item(item, tags=(tag_name,))
-                            self.bom_a_tree.tag_configure(tag_name, background='#FFFF99')
-                            self.bom_a_tree.see(item)
-                            found_in_a = True
-
-                # 同样在B树中查找
-                for item in self.bom_b_tree.get_children():
-                    values = self.bom_b_tree.item(item, 'values')
-                    columns = self.bom_b_tree['columns']
-
-                    # 查找物料编号列
-                    pn_col_idx = -1
-                    for i, col in enumerate(columns):
-                        if col == 'P/N':
-                            pn_col_idx = i
-                            break
-
-                    # 如果找到了物料编号列
-                    if pn_col_idx >= 0 and pn_col_idx < len(values):
-                        cell_value = str(values[pn_col_idx]).strip()
-
-                        # 精确匹配料号
-                        if cell_value == found_pn:
-                            # 高亮显示
-                            tag_name = f"material_highlight_bom_b_{item}_{found_pn}"
-                            if not hasattr(self, 'highlight_tags'):
-                                self.highlight_tags = set()
-                            self.highlight_tags.add(tag_name)
-                            self.bom_b_tree.item(item, tags=(tag_name,))
-                            self.bom_b_tree.tag_configure(tag_name, background='#FFFF99')
-                            self.bom_b_tree.see(item)
-                            found_in_b = True
-
-                if found_in_a or found_in_b:
-                    print(f"成功高亮显示替代料号: {found_pn}")
-                    return
-                else:
-                    print(f"未能在任何树中找到并高亮替代料号: {found_pn}")
-
-        # 特殊处理位号行 - 优先提取位号，然后查找对应物料信息
-        if is_positions:
-            # 提取位号列表
-            refs = re.findall(ref_pattern, line_text)
-            if refs:
-                # 选取用户双击附近的位号
-                closest_ref = None
-                min_distance = float('inf')
-                for ref in refs:
-                    start_idx = line_text.find(ref)
-                    if start_idx != -1:
-                        distance = abs(start_idx - col)
-                        if distance < min_distance:
-                            min_distance = distance
-                            closest_ref = ref
-
-                if closest_ref and min_distance < 10:  # 认为距离小于10个字符是用户有意双击的
-                    found_ref = closest_ref
-
-        # 如果不是位号行或未找到最近位号，尝试常规匹配
-        if not found_ref and not found_pn:
-            # 查找位号
-            ref_matches = re.findall(ref_pattern, line_text)
-            for ref in ref_matches:
-                # 检查是否为有效位号（在A或B中存在）
-                if self.is_valid_reference(ref):
-                    # 计算与光标的距离
-                    start_idx = line_text.find(ref)
-                    if start_idx != -1 and abs(start_idx - col) < 10:  # 只选择接近光标的位号
-                        found_ref = ref
-                        break
-
-        # 如果找不到位号，尝试查找料号
-        if not found_ref and not found_pn:
-            # 提取整行中的料号信息
-            pn_matches = re.findall(pn_pattern, line_text)
-
-            # 查找最接近光标位置的料号
-            closest_pn = None
-            min_distance = float('inf')
-
-            for pn in pn_matches:
-                if self.is_valid_pn(pn):
-                    # 查找料号在文本中的位置
-                    start_idx = line_text.find(pn)
-                    if start_idx != -1:
-                        # 计算与光标的距离
-                        distance = abs(start_idx - col)
-                        if distance < min_distance:
-                            min_distance = distance
-                            closest_pn = pn
-
-            # 如果找到了最接近的料号，使用它
-            if closest_pn and min_distance < 15:  # 使用稍大的距离阈值
-                found_pn = closest_pn
-
-        # 如果找不到料号，尝试查找MPN
-        if not found_ref and not found_pn:
-            # 提取整行中的MPN信息
-            mpn_matches = re.findall(mpn_pattern, line_text)
-
-            # 查找最接近光标位置的MPN
-            closest_mpn = None
-            min_distance = float('inf')
-
-            for mpn in mpn_matches:
-                if self.is_valid_mpn(mpn):
-                    # 查找MPN在文本中的位置
-                    start_idx = line_text.find(mpn)
-                    if start_idx != -1:
-                        # 计算与光标的距离
-                        distance = abs(start_idx - col)
-                        if distance < min_distance:
-                            min_distance = distance
-                            closest_mpn = mpn
-
-            # 如果找到了最接近的MPN，使用它
-            if closest_mpn and min_distance < 15:  # 使用稍大的距离阈值
-                found_mpn = closest_mpn
-
-        # 显示找到的信息
-        if found_ref:
-            # 根据上下文，决定是普通位号比较还是变更位号比较
-            if is_added_ref:
-                # 对于新增位号，只有B中有该位号
-                info_b, _ = self.find_reference_info(self.comparer.bom_b, found_ref)
-                if info_b:
-                    actual_pn_b = info_b.get('P/N', '')
-                    print(f"位号{found_ref}在B BOM中的料号: {actual_pn_b}")
-                    # 查找A中是否有相同料号的物料
-                    info_a = self.find_pn_info(self.comparer.bom_a, actual_pn_b)
-                    # 高亮显示
-                    self.highlight_reference_in_trees(found_ref, None, actual_pn_b)
-                    return
-            elif is_removed_ref:
-                # 对于移除位号，只有A中有该位号
-                info_a, _ = self.find_reference_info(self.comparer.bom_a, found_ref)
-                if info_a:
-                    actual_pn_a = info_a.get('P/N', '')
-                    print(f"位号{found_ref}在A BOM中的料号: {actual_pn_a}")
-                    # 查找B中是否有相同料号的物料
-                    info_b = self.find_pn_info(self.comparer.bom_b, actual_pn_a)
-                    # 高亮显示
-                    self.highlight_reference_in_trees(found_ref, actual_pn_a)
-                    return
-
-            # 获取位号在A和B中的信息
-            info_a, _ = self.find_reference_info(self.comparer.bom_a, found_ref)
-            info_b, _ = self.find_reference_info(self.comparer.bom_b, found_ref)
-
-            # 如果位号在A中存在
-            if info_a:
-                actual_pn_a = info_a.get('P/N', '')
-                print(f"位号{found_ref}在A BOM中的料号: {actual_pn_a}")
-                # 如果位号在B中也存在
-                if info_b:
-                    actual_pn_b = info_b.get('P/N', '')
-                    print(f"位号{found_ref}在B BOM中的料号: {actual_pn_b}")
-                    # 高亮显示，使用实际料号
-                    self.highlight_reference_in_trees(found_ref, actual_pn_a, actual_pn_b)
-                else:
-                    # 只在A中存在，高亮A中的料号
-                    self.highlight_reference_in_trees(found_ref, actual_pn_a)
-            # 如果位号只在B中存在
-            elif info_b:
-                actual_pn_b = info_b.get('P/N', '')
-                print(f"位号{found_ref}在B BOM中的料号: {actual_pn_b}")
-                # 高亮B中的料号
-                self.highlight_reference_in_trees(found_ref, None, actual_pn_b)
-            else:
-                # 如果在A和B中都找不到位号信息，使用常规高亮
-                self.highlight_reference_in_trees(found_ref)
-        elif found_pn:
-            # 双击料号时，高亮对应的特定料号（直接使用双击的料号）
-            print(f"高亮显示用户双击的料号: {found_pn}")
-            self.highlight_material_in_both_trees(found_pn)
-        elif found_mpn:
-            # 查找包含该MPN的物料并高亮显示
-            info_a = self.find_mpn_info(self.comparer.bom_a, found_mpn)
-            info_b = self.find_mpn_info(self.comparer.bom_b, found_mpn)
-
-            if info_a:
-                self.highlight_material_in_tree(self.bom_a_tree, info_a.get('P/N', ''))
-            if info_b:
-                self.highlight_material_in_tree(self.bom_b_tree, info_b.get('P/N', ''))
-        else:
-            # 恢复光标位置的选区，查找更多匹配可能
-            word_start = self.result_text.index(f"@{event.x},{event.y} wordstart")
-            word_end = self.result_text.index(f"@{event.x},{event.y} wordend")
-            selected_word = self.result_text.get(word_start, word_end)
-
-            if selected_word and len(selected_word) > 2:
-                self.display_text_search_details(selected_word)
-
-    def clear_tree_highlights(self):
-        """清除所有树视图中的高亮显示"""
-        print("清除所有高亮显示")
-
-        # 清除BOM A树视图中的高亮显示
-        for item in self.bom_a_tree.get_children():
-            self.bom_a_tree.item(item, tags=())
-
-        # 清除BOM B树视图中的高亮显示
-        for item in self.bom_b_tree.get_children():
-            self.bom_b_tree.item(item, tags=())
-
-        # 清除所有标签配置 - 使用存储的标签列表
-        if hasattr(self, 'highlight_tags'):
-            for tag in self.highlight_tags:
-                try:
-                    if tag.startswith('ref_highlight_bom_a_'):
-                        self.bom_a_tree.tag_configure(tag, background='')
-                    elif tag.startswith('ref_highlight_bom_b_'):
-                        self.bom_b_tree.tag_configure(tag, background='')
-                except Exception as e:
-                    print(f"清除标签配置时出错: {e}")
-
-            # 清除标签列表
-            self.highlight_tags.clear()
-
-        # 恢复原始值
-        if hasattr(self, 'original_values') and self.original_values:
-            print(f"恢复原始值，共{len(self.original_values)}个值")
-            for key, value in list(self.original_values.items()):
-                try:
-                    # 解析键值 - 新的键值格式是 id(tree).item.Reference.ref
-                    parts = key.split('.')
-                    if len(parts) >= 4:  # 新格式
-                        tree_id = parts[0]
-                        item_id = parts[1]
-                        column = parts[2]
-
-                        # 确定树视图
-                        tree = None
-                        if id(self.bom_a_tree) == int(tree_id):
-                            tree = self.bom_a_tree
-                        elif id(self.bom_b_tree) == int(tree_id):
-                            tree = self.bom_b_tree
-
-                        if tree and item_id in tree.get_children():
-                            # 恢复原始值
-                            tree.set(item_id, column, value)
-                            print(f"恢复原始值: {item_id}.{column} = {value}")
-                    elif len(parts) >= 3:  # 兼容旧格式
-                        tree_name = parts[0]
-                        item_id = parts[1]
-                        column = parts[2]
-
-                        # 确定树视图
-                        tree = None
-                        if 'bom_a_tree' in tree_name:
-                            tree = self.bom_a_tree
-                        elif 'bom_b_tree' in tree_name:
-                            tree = self.bom_b_tree
-
-                        if tree and item_id in tree.get_children():
-                            # 恢复原始值
-                            tree.set(item_id, column, value)
-                            print(f"恢复原始值: {item_id}.{column} = {value}")
-                except Exception as e:
-                    print(f"恢复原始值时出错: {e}")
-
-            # 清除存储的原始值
-            self.original_values.clear()
-
-    def is_valid_reference(self, ref):
-        """检查是否为有效位号（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        # 在A中查找该位号
-        for _, row in self.comparer.bom_a.iterrows():
-            refs = str(row.get('Reference', ''))
-            if ref in refs.split(',') or ref in refs.split():
-                return True
-
-        # 在B中查找该位号
-        for _, row in self.comparer.bom_b.iterrows():
-            refs = str(row.get('Reference', ''))
-            if ref in refs.split(',') or ref in refs.split():
-                return True
-
-        return False
-
-    def is_valid_pn(self, pn):
-        """检查是否为有效料号（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        # 打印调试信息
-        print(f"检查料号是否有效: {pn}")
-
-        # 在A中查找该料号，使用精确匹配
-        found_a = (self.comparer.bom_a['P/N'].astype(str) == pn).any()
-        if not found_a:
-            # 如果精确匹配失败，尝试模糊匹配
-            found_a = self.comparer.bom_a['P/N'].astype(str).str.contains(pn, regex=False).any()
-
-        # 在B中查找该料号，使用精确匹配
-        found_b = (self.comparer.bom_b['P/N'].astype(str) == pn).any()
-        if not found_b:
-            # 如果精确匹配失败，尝试模糊匹配
-            found_b = self.comparer.bom_b['P/N'].astype(str).str.contains(pn, regex=False).any()
-
-        result = found_a or found_b
-        print(f"料号{pn}在BOM中{'存在' if result else '不存在'}")
-        return result
-
-    def is_valid_mpn(self, mpn):
-        """检查是否为有效MPN（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        if 'MPN' not in self.comparer.bom_a.columns or 'MPN' not in self.comparer.bom_b.columns:
-            return False
-
-        # 在A中查找该MPN
-        found_a = self.comparer.bom_a['MPN'].astype(str).str.contains(mpn, na=False).any()
-        # 在B中查找该MPN
-        found_b = self.comparer.bom_b['MPN'].astype(str).str.contains(mpn, na=False).any()
-
-        return found_a or found_b
-
-    def highlight_reference_in_trees(self, ref, pn_a=None, pn_b=None):
-        """在树视图中高亮显示包含指定位号的行，并标红位号字段
-
-        Args:
-            ref: 要高亮的位号
-            pn_a: 可选的A BOM中的料号，用于精确匹配
-            pn_b: 可选的B BOM中的料号，用于精确匹配
-        """
-        print(f"高亮显示位号: {ref}")
-        print(f"指定的料号: A={pn_a}, B={pn_b}")
-
-        # 先彻底清除之前的高亮，确保之前的标记被清除
-        self.clear_tree_highlights()
-
-        # 在BOM A中查找位号
-        info_a, _ = self.find_reference_info(self.comparer.bom_a, ref)
-        # 在BOM B中查找位号
-        info_b, _ = self.find_reference_info(self.comparer.bom_b, ref)
-
-        # 如果两个BOM中都没有找到该位号，则返回
-        if info_a is None and info_b is None:
-            print(f"未找到位号: {ref}")
-            return
-
-        # 初始化标签列表，如果不存在
-        if not hasattr(self, 'highlight_tags'):
-            self.highlight_tags = set()
-
-        # 在BOM A中高亮显示对应行并标红位号
-        if info_a is not None:
-            print(f"在BOM A中找到位号: {ref}")
-            # 如果没有指定料号，使用位号对应的料号
-            if pn_a is None:
-                pn_a = info_a.get('P/N', '')
-            print(f"在BOM A中使用料号: {pn_a}")
-            self.highlight_reference_cell(self.bom_a_tree, ref, pn_a)
-
-        # 在BOM B中高亮显示对应行并标红位号
-        if info_b is not None:
-            print(f"在BOM B中找到位号: {ref}")
-            # 如果没有指定料号，使用位号对应的料号
-            if pn_b is None:
-                pn_b = info_b.get('P/N', '')
-            print(f"在BOM B中使用料号: {pn_b}")
-            self.highlight_reference_cell(self.bom_b_tree, ref, pn_b)
-
-        # 处理位号移除或新增的情况
-        if info_a is not None and info_b is None:
-            # 位号在A中存在但在B中不存在，说明该位号被移除
-            print(f"位号{ref}在B中被移除，尝试高亮对应的物料行")
-            self.highlight_corresponding_material_row(ref, info_a, 'A_to_B')
-        elif info_a is None and info_b is not None:
-            # 位号在A中不存在但在B中存在，说明该位号是新增的
-            print(f"位号{ref}在B中是新增的，尝试高亮对应的物料行")
-            self.highlight_corresponding_material_row(ref, info_b, 'B_to_A')
-        elif info_a is not None and info_b is not None:
-            # 位号在A和B中都存在，检查是否物料变更
-            pn_a = info_a.get('P/N', '')
-            pn_b = info_b.get('P/N', '')
-            if pn_a != pn_b:
-                print(f"位号{ref}的物料发生变更: {pn_a} -> {pn_b}")
-
-    def highlight_corresponding_material_row(self, ref, info, direction):
-        """高亮显示与指定位号对应的物料行
-
-        Args:
-            ref: 位号
-            info: 位号对应的物料信息
-            direction: 方向，'A_to_B'表示从原始BOM到新BOM，'B_to_A'表示从新BOM到原始BOM
-        """
-        # 获取物料编号
-        pn = info.get('P/N', '')
-        if not pn:
-            print(f"无法获取位号{ref}对应的物料编号")
-            return
-
-        # 确定目标树和源树
-        if direction == 'A_to_B':
-            # 从原始BOM到新BOM，在B树中查找相同物料
-            target_tree = self.bom_b_tree
-            # source_tree变量在这里没有使用，可以删除
-            target_bom = self.comparer.bom_b
-        else:  # 'B_to_A'
-            # 从新BOM到原始BOM，在A树中查找相同物料
-            target_tree = self.bom_a_tree
-            # source_tree变量在这里没有使用，可以删除
-            target_bom = self.comparer.bom_a
-
-        # 在目标树中查找相同物料编号的行
-        found = False
-        for item in target_tree.get_children():
-            values = target_tree.item(item, 'values')
-            columns = target_tree['columns']
-
-            # 查找物料编号列
-            pn_col_idx = -1
-            for i, col in enumerate(columns):
-                if col == 'P/N':
-                    pn_col_idx = i
-                    break
-
-            # 如果找到了物料编号列
-            if pn_col_idx >= 0 and pn_col_idx < len(values):
-                cell_value = str(values[pn_col_idx])
-
-                # 检查是否与目标物料编号匹配
-                if cell_value == pn:
-                    # 定义一个特殊的标签，用于标记这一行
-                    tree_name = "bom_a" if target_tree == self.bom_a_tree else "bom_b"
-                    tag_name = f"material_highlight_{tree_name}_{item}_{pn}"
-
-                    # 初始化标签列表，如果不存在
-                    if not hasattr(self, 'highlight_tags'):
-                        self.highlight_tags = set()
-
-                    # 将标签添加到列表中
-                    self.highlight_tags.add(tag_name)
-
-                    # 将这个标签应用于该行
-                    target_tree.item(item, tags=(tag_name,))
-
-                    # 配置这个标签的样式，将背景设置为黄色
-                    target_tree.tag_configure(tag_name, background='#FFFF99')  # 黄色背景
-
-                    # 滚动到该行
-                    target_tree.see(item)
-                    found = True
-                    print(f"在{tree_name}中找到并高亮显示了物料 {pn}")
-
-        if not found:
-            print(f"在目标树中未找到物料 {pn}")
-
-            # 尝试查找替代料或相似物料
-            # 直接检查当前料号的替代料
-            alt_found = False
-            if pn in self.comparer.alternative_map:
-                # 如果当前料号有替代料
-                alt_pns = self.comparer.alternative_map[pn]
-                for alt_pn in alt_pns:
-                    # 在目标BOM中查找该替代料
-                    if alt_pn in target_bom['P/N'].values:
-                        print(f"在目标树中找到替代料 {alt_pn}")
-                        # 高亮显示该替代料
-                        self.highlight_material_in_tree(target_tree, alt_pn)
-                        alt_found = True
-                        break
-
-            # 如果没有找到替代料，检查是否有其他料号将当前料号作为替代料
-            if not alt_found:
-                for other_pn, alt_pns in self.comparer.alternative_map.items():
-                    if pn in alt_pns:
-                        # 如果当前料号是其他料号的替代料
-                        # 先检查主料号
-                        if other_pn in target_bom['P/N'].values:
-                            print(f"在目标树中找到主料号 {other_pn}")
-                            self.highlight_material_in_tree(target_tree, other_pn)
-                            alt_found = True
-                            break
-
-                        # 再检查其他替代料
-                        for alt_pn in alt_pns:
-                            if alt_pn != pn and alt_pn in target_bom['P/N'].values:
-                                print(f"在目标树中找到替代料 {alt_pn}")
-                                self.highlight_material_in_tree(target_tree, alt_pn)
-                                alt_found = True
-                                break
-
-                        if alt_found:
-                            break
-
-    def highlight_reference_cell(self, tree, ref, pn):
-        """在树视图中高亮显示包含指定位号的行，并标红位号字段
-
-        Args:
-            tree: 树视图对象
-            ref: 要高亮的位号
-            pn: 物料编号，用于精确匹配行
-        """
-        print(f"在树中高亮显示位号: {ref}, 料号: {pn}")
-        found = False
-
-        # 清除树视图的选择状态，避免蓝色高亮与黄色高亮同时存在
-        tree.selection_remove(tree.selection())
-
-        # 获取所有行
-        for item in tree.get_children():
-            # 获取行数据
-            values = tree.item(item, 'values')
-            columns = tree['columns']
-
-            # 查找物料编号列和位号列
-            pn_col_idx = -1
-            ref_col_idx = -1
-            for i, col in enumerate(columns):
-                if col == 'P/N':
-                    pn_col_idx = i
-                elif col == 'Reference':
-                    ref_col_idx = i
-
-            # 如果找到了物料编号列和位号列
-            if pn_col_idx >= 0 and pn_col_idx < len(values) and ref_col_idx >= 0 and ref_col_idx < len(values):
-                cell_pn = str(values[pn_col_idx]).strip()
-                cell_ref = str(values[ref_col_idx]).strip()
-
-                # 检查位号是否匹配
-                ref_match = False
-                if ref in cell_ref.split(',') or ref in cell_ref.split():
-                    ref_match = True
-
-                # 检查料号是否匹配
-                pn_match = (cell_pn == pn)
-
-                # 如果位号和料号都匹配
-                if ref_match and pn_match:
-                    print(f"找到匹配的位号和料号: {ref}, {pn}")
-                    found = True
-
-                    # 定义一个特殊的标签，用于标记这一行
-                    tree_name = "bom_a" if tree == self.bom_a_tree else "bom_b"
-                    tag_name = f"ref_highlight_{tree_name}_{item}_{ref}"
-
-                    # 初始化标签列表，如果不存在
-                    if not hasattr(self, 'highlight_tags'):
-                        self.highlight_tags = set()
-
-                    # 将标签添加到列表中
-                    self.highlight_tags.add(tag_name)
-
-                    # 将这个标签应用于该行
-                    tree.item(item, tags=(tag_name,))
-
-                    # 配置这个标签的样式，使用黄色背景
-                    tree.tag_configure(tag_name, background='#FFFF99')
-
-                    # 滚动到该行
-                    tree.see(item)
-                    break
-
-        # 如果没有找到，确保清除所有选择，避免用户困惑
-        if not found:
-            print(f"未找到匹配的位号和料号: {ref}, {pn}")
-            tree.selection_remove(tree.selection())
-
-        return found
-
-    def highlight_material_in_tree(self, tree, pn):
-        """在指定的树视图中高亮显示指定物料编号的行"""
-        print(f"在树中查找并高亮料号: {pn}")
-        found = False
-
-        # 清除树视图的选择状态，避免蓝色高亮与黄色高亮同时存在
-        tree.selection_remove(tree.selection())
-
-        # 获取所有行
-        for item in tree.get_children():
-            # 获取行数据
-            values = tree.item(item, 'values')
-            columns = tree['columns']
-
-            # 查找物料编号列
-            pn_col_idx = -1
-            for i, col in enumerate(columns):
-                if col == 'P/N':
-                    pn_col_idx = i
-                    break
-
-            # 如果找到了物料编号列
-            if pn_col_idx >= 0 and pn_col_idx < len(values):
-                cell_value = str(values[pn_col_idx]).strip()
-
-                # 打印调试信息
-                # print(f"比较: '{cell_value}' vs '{pn}'")
-
-                # 精确匹配料号
-                if cell_value == pn:
-                    print(f"找到精确匹配的料号: {pn}")
-                    found = True
-
-                    # 定义一个特殊的标签，用于标记这一行
-                    tree_name = "bom_a" if tree == self.bom_a_tree else "bom_b"
-                    tag_name = f"material_highlight_{tree_name}_{item}_{pn}"
-
-                    # 初始化标签列表，如果不存在
-                    if not hasattr(self, 'highlight_tags'):
-                        self.highlight_tags = set()
-
-                    # 将标签添加到列表中
-                    self.highlight_tags.add(tag_name)
-
-                    # 将这个标签应用于该行
-                    tree.item(item, tags=(tag_name,))
-
-                    # 配置这个标签的样式，加粗字体并使用黄色背景，以便更明显
-                    tree.tag_configure(tag_name, background='#FFFF99', font=('Arial', 10, 'bold'))
-
-                    # 取消任何现有选择，不使用蓝色高亮
-                    tree.selection_remove(tree.selection())
-
-                    # 不要设置选择，避免蓝色高亮
-                    # tree.selection_set(item)
-
-                    # 滚动到该行
-                    tree.see(item)
-
-                    # 仅将焦点设置到该行，但不选择它
-                    # tree.focus(item)
-
-        # 如果没有找到，确保清除所有选择，避免用户困惑
-        if not found:
-            tree.selection_remove(tree.selection())
-
-        return found
-
-    def highlight_material_in_both_trees(self, pn):
-        """在两个BOM树中高亮显示指定物料编号的行"""
-        print(f"在两个BOM树中高亮显示物料: {pn}")
-
-        # 先清除之前的高亮显示
-        self.clear_tree_highlights()
-
-        # 确保清除所有树视图的选择状态，避免同时存在蓝色选择和黄色高亮
-        if hasattr(self, 'bom_a_tree'):
-            self.bom_a_tree.selection_remove(self.bom_a_tree.selection())
-        if hasattr(self, 'bom_b_tree'):
-            self.bom_b_tree.selection_remove(self.bom_b_tree.selection())
-
-        # 在A树中高亮显示
-        found_a = self.highlight_material_in_tree(self.bom_a_tree, pn)
-        if found_a:
-            print(f"在BOM A中找到并高亮显示了物料 {pn}")
-
-        # 在B树中高亮显示
-        found_b = self.highlight_material_in_tree(self.bom_b_tree, pn)
-        if found_b:
-            print(f"在BOM B中找到并高亮显示了物料 {pn}")
-
-        # 如果两个BOM中都没有找到该物料，输出提示信息
-        if not found_a and not found_b:
-            print(f"在两个BOM中都未找到物料 {pn}")
-
-        return found_a or found_b
-
-    def highlight_row_in_tree(self, tree, search_column, search_value, tag):
-        """在树视图中高亮显示符合条件的行
-
-        Args:
-            tree: 树视图对象
-            search_column: 要搜索的列名
-            search_value: 要搜索的值
-            tag: 要应用的标签名
-
-        Returns:
-            bool: 是否找到并高亮了符合条件的行
-        """
-        print(f"在树中查找并高亮: 列={search_column}, 值={search_value}")
-        found = False
-
-        # 获取所有行
-        for item in tree.get_children():
-            # 获取行数据
-            values = tree.item(item, 'values')
-            columns = tree['columns']
-
-            # 查找目标列
-            col_idx = -1
-            for i, col in enumerate(columns):
-                if col == search_column:
-                    col_idx = i
-                    break
-
-            # 如果找到了目标列
-            if col_idx >= 0 and col_idx < len(values):
-                cell_value = str(values[col_idx]).strip()
-
-                # 检查是否匹配
-                if cell_value == search_value:
-                    print(f"找到匹配的行: {search_value}")
-                    found = True
-
-                    # 将标签应用于该行
-                    tree.item(item, tags=(tag,))
-
-                    # 配置标签样式
-                    tree.tag_configure(tag, background='#FFFF99')
-
-                    # 滚动到该行
-                    tree.see(item)
-                    break
-
-        return found
-
-    def is_valid_pn(self, pn):
-        """检查是否为有效料号（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        # 在A中查找该料号
-        found_a = self.comparer.bom_a['P/N'].astype(str).str.contains(pn).any()
-        # 在B中查找该料号
-        found_b = self.comparer.bom_b['P/N'].astype(str).str.contains(pn).any()
-
-        return found_a or found_b
-
-    def is_valid_mpn(self, mpn):
-        """检查是否为有效MPN（在BOM A或B中存在）"""
-        if not hasattr(self.comparer, 'bom_a') or not hasattr(self.comparer, 'bom_b'):
-            return False
-
-        if 'MPN' not in self.comparer.bom_a.columns or 'MPN' not in self.comparer.bom_b.columns:
-            return False
-
-        # 在A中查找该MPN
-        found_a = self.comparer.bom_a['MPN'].astype(str).str.contains(mpn, na=False).any()
-        # 在B中查找该MPN
-        found_b = self.comparer.bom_b['MPN'].astype(str).str.contains(mpn, na=False).any()
-
-        return found_a or found_b
-
-    def find_reference_info(self, bom_data, ref):
-        """在BOM数据中查找位号对应的信息，返回物料信息及位号位置"""
-        if bom_data is None or 'Reference' not in bom_data.columns:
-            return None, None
-
-        for _, row in bom_data.iterrows():
-            refs = str(row.get('Reference', ''))
-
-            # 分割位号字符串为列表
-            ref_list = []
-            if ',' in refs:
-                ref_list = [r.strip() for r in refs.split(',')]
-            else:
-                ref_list = [r.strip() for r in refs.split()]
-
-            if ref in ref_list:
-                # 返回匹配的物料信息和位号在列表中的位置
-                return row.to_dict(), ref_list.index(ref)
-
-        return None, None
-
-    def find_pn_info(self, bom_data, pn):
-        """在BOM数据中查找料号对应的信息"""
-        if bom_data is None or 'P/N' not in bom_data.columns:
-            return None
-
-        # 只进行精确匹配，不再进行模糊匹配
-        for _, row in bom_data.iterrows():
-            if str(row.get('P/N', '')).strip() == pn:
-                return row.to_dict()
-
-        return None
-
-    def find_mpn_info(self, bom_data, mpn):
-        """在BOM数据中查找MPN对应的信息"""
-        if bom_data is None or 'MPN' not in bom_data.columns:
-            return None
-
-        # 只进行精确匹配，不再进行模糊匹配
-        for _, row in bom_data.iterrows():
-            if str(row.get('MPN', '')).strip() == mpn:
-                return row.to_dict()
-
-        return None
-
-    def setup_synchronized_scrolling(self):
-        """设置两个BOM表格的同步滚动"""
-        # 标记是否正在处理同步，防止无限递归
-        self.syncing_x = False
-        self.syncing_y = False
-
-        # 重新定义滚动函数为类的方法
-        def sync_a_to_b_xview(*args):
-            if not self.syncing_x:
-                self.syncing_x = True
-                self.bom_b_tree.xview(*args)
-                self.syncing_x = False
-
-        def sync_b_to_a_xview(*args):
-            if not self.syncing_x:
-                self.syncing_x = True
-                self.bom_a_tree.xview(*args)
-                self.syncing_x = False
-
-        def sync_a_to_b_yview(*args):
-            if not self.syncing_y:
-                self.syncing_y = True
-                self.bom_b_tree.yview(*args)
-                self.syncing_y = False
-
-        def sync_b_to_a_yview(*args):
-            if not self.syncing_y:
-                self.syncing_y = True
-                self.bom_a_tree.yview(*args)
-                self.syncing_y = False
-
-        # 配置BOM表格的水平滚动条
-        self.bom_a_xscroll.config(command=lambda *args: [self.bom_a_tree.xview(*args), sync_a_to_b_xview(*args)])
-        self.bom_b_xscroll.config(command=lambda *args: [self.bom_b_tree.xview(*args), sync_b_to_a_xview(*args)])
-
-        # 配置BOM表格的垂直滚动条
-        self.bom_a_yscroll.config(command=lambda *args: [self.bom_a_tree.yview(*args), sync_a_to_b_yview(*args)])
-        self.bom_b_yscroll.config(command=lambda *args: [self.bom_b_tree.yview(*args), sync_b_to_a_yview(*args)])
-
-        # 处理Windows上的鼠标滚轮事件
-        def on_mousewheel_win(event, tree):
-            if event.delta > 0:
-                tree.yview_scroll(-2, "units")  # 向上滚动
-            else:
-                tree.yview_scroll(2, "units")   # 向下滚动
-
-        # 处理Linux/macOS上的鼠标滚轮事件
-        def on_mousewheel_linux_up(_, tree):
-            tree.yview_scroll(-2, "units")  # 向上滚动
-
-        def on_mousewheel_linux_down(_, tree):
-            tree.yview_scroll(2, "units")  # 向下滚动
-
-        # Linux/macOS鼠标滚轮事件绑定（向下滚动）
-        self.bom_a_tree.bind("<Button-5>", lambda event: [on_mousewheel_linux_down(event, self.bom_a_tree),
-                                                        sync_a_to_b_yview("moveto", self.bom_a_tree.yview()[0])])
-        self.bom_b_tree.bind("<Button-5>", lambda event: [on_mousewheel_linux_down(event, self.bom_b_tree),
-                                                        sync_b_to_a_yview("moveto", self.bom_b_tree.yview()[0])])
-
-        # Windows鼠标滚轮事件绑定
-        self.bom_a_tree.bind("<MouseWheel>", lambda event: [on_mousewheel_win(event, self.bom_a_tree),
-                                                          sync_a_to_b_yview("moveto", self.bom_a_tree.yview()[0])])
-        self.bom_b_tree.bind("<MouseWheel>", lambda event: [on_mousewheel_win(event, self.bom_b_tree),
-                                                          sync_b_to_a_yview("moveto", self.bom_b_tree.yview()[0])])
-
-        # Linux/macOS鼠标滚轮事件绑定（向上滚动）
-        self.bom_a_tree.bind("<Button-4>", lambda event: [on_mousewheel_linux_up(event, self.bom_a_tree),
-                                                        sync_a_to_b_yview("moveto", self.bom_a_tree.yview()[0])])
-        self.bom_b_tree.bind("<Button-4>", lambda event: [on_mousewheel_linux_up(event, self.bom_b_tree),
-                                                        sync_b_to_a_yview("moveto", self.bom_b_tree.yview()[0])])
 
 class FieldMappingDialog:
     """字段映射选择对话框，用于手动选择BOM文件中的字段映射"""
@@ -4203,7 +2417,7 @@ class FieldMappingDialog:
         # 创建顶层窗口
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(title)
-        self.dialog.transient(parent)  # 设置为父窗口的临时窗口
+        self.dialog.transient(parent.winfo_toplevel())
         self.dialog.grab_set()  # 模态对话框
         self.dialog.focus_set()  # 获取焦点
 

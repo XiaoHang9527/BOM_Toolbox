@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from threading import RLock
 
 
 CONFIG_FILENAME = "bom_toolbox_config.json"
@@ -69,7 +70,16 @@ def load_section(section, defaults=None, legacy_filenames=(), legacy_validator=N
     return dict(defaults)
 
 
+_save_lock = RLock()
+
+
 def save_section(section, value):
+    # Desktop pages and workers can save different sections during the same import.
+    with _save_lock:
+        return _save_section(section, value)
+
+
+def _save_section(section, value):
     config_path = get_config_path()
     os.makedirs(os.path.dirname(config_path), exist_ok=True)
     unified = _read_json(config_path)

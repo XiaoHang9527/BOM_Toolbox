@@ -17,9 +17,11 @@ import gc  # 用于垃圾回收控制
 import json  # 用于配置文件存储和加载
 import logging  # 用于日志记录
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-from openpyxl.utils import get_column_letter
-import concurrent.futures
-from concurrent.futures import ThreadPoolExecutor, as_completed  # 用于并行处理
+from openpyxl import Workbook, load_workbook
+from pathlib import Path
+from collections import defaultdict
+from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 from datetime import datetime  # 用于生成时间戳
 # 引入多进程相关库
 import multiprocessing as mp
@@ -38,6 +40,7 @@ try:
     from packaging import version as pkg_version  # 用于版本比较
 except ImportError:
     from bom_toolbox_core.optional_dependency_compat import version as pkg_version
+from bom_toolbox_core.bom_excel_compat import FILE_TYPES, read_table, split_refs, standardize
 from bom_toolbox_core.shared_config import get_config_path, load_section, save_section
 
 # 定义版本信息和更新相关常量
@@ -257,7 +260,8 @@ def prepare_regex_patterns(ref_designators):
     chunk_size = min(50, max(5, len(ref_set) // 100))
 
     # 将位号分成多个块
-    ref_chunks = [list(ref_set)[i:i+chunk_size] for i in range(0, len(ref_set), chunk_size)]
+    refs = sorted(ref_set)
+    ref_chunks = [refs[i:i+chunk_size] for i in range(0, len(refs), chunk_size)]
 
     # 为每个块创建单独的正则表达式
     # 1. 用于字母后缀匹配的模式（仅用于特殊情况，如U401匹配U401A）
@@ -306,232 +310,64 @@ def prepare_regex_patterns(ref_designators):
     # 将两种模式都返回
     return {'suffix_patterns': suffix_patterns, 'exact_patterns': exact_patterns}
 
-def page_task_generator(doc, ref_set, patterns):
-    """生成页面处理任务"""
-    for page_num in range(len(doc)):
-        try:
-            page = doc[page_num]
-            yield (page_num + 1, page, ref_set, patterns)
-        except Exception as e:
-            print(f"警告: 加载页面 {page_num + 1} 失败: {str(e)}")
-            continue
-
 def _highlight_safe_ref(page, ref, highlight_color, text_instances=None):
-    """
-    安全地高亮页面上的位号，确保精确匹配
+    """高亮完整位号。搜索、标注异常交由逐页处理逻辑记录。"""
+    areas = []
+    pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(ref) + r"(?![A-Za-z0-9])")
+    if text_instances is None:
+        text_instances = page.search_for(ref)
+    for area in text_instances:
+        rect = fitz.Rect(area.x0 - 10, area.y0 - 2, area.x1 + 10, area.y1 + 2)
+        if pattern.search(page.get_text("text", clip=rect)):
+            annot = page.add_highlight_annot(area)
+            annot.set_colors(stroke=highlight_color)
+            annot.update()
+            areas.append(area)
+    return areas
 
-    Args:
-        page: PDF页面对象
-        ref: 要高亮的位号
-        highlight_color: 高亮颜色
-        text_instances: 可选的预定义文本实例列表
 
-    Returns:
-        找到并高亮的位号区域列表
-    """
-    highlighted_areas = []
+def _annotation_text(ref, match, details):
+    lines = [f"位号: {ref}" + (f" (匹配: {match})" if ref != match else "")]
+    parts = details.get("parts") or [details]
+    if len(parts) > 1:
+        lines.append(details["relationship"])
+    for part in parts:
+        for key, title in (("Item", "Item"), ("PN", "料号"), ("Description", "描述"),
+                           ("MfrPN", "厂商料号"), ("Manufacturer", "制造商")):
+            if part.get(key):
+                lines.append(f"{title}: {part[key]}")
+    return "\n".join(lines)
 
-    try:
-        # 如果没有提供文本实例，就在页面上搜索
-        if not text_instances:
-            # 首先获取页面上所有包含ref的区域
-            text_instances = page.search_for(ref)
-
-        if not text_instances:
-            return highlighted_areas
-
-        # 对每个找到的区域进行验证
-        for inst in text_instances:
-            # 获取区域周围的文本
-            rect = inst  # 区域坐标
-            # 略微扩大搜索区域，确保能获取到完整的上下文
-            expanded_rect = fitz.Rect(rect.x0 - 10, rect.y0 - 2,
-                                     rect.x1 + 10, rect.y1 + 2)
-
-            # 获取这个区域的文本
-            area_text = page.get_text("text", clip=expanded_rect)
-
-            # 使用正则表达式验证这个区域包含的是完整位号（前后有非字母数字字符或文本边界）
-            # 创建一个严格的边界检查模式
-            pattern = r'(?:^|[^A-Za-z0-9])' + re.escape(ref) + r'(?:[^A-Za-z0-9]|$)'
-
-            matches = re.search(pattern, area_text)
-            if matches:
-                # 这是一个有效匹配，添加高亮
-                annot = page.add_highlight_annot(inst)
-                annot.set_colors(stroke=highlight_color)
-                annot.update()
-                highlighted_areas.append(inst)
-    except Exception as e:
-        print(f"安全高亮位号 {ref} 时出错: {str(e)}")
-
-    return highlighted_areas
 
 def _process_page(page_data):
-    """
-    处理单个PDF页面并高亮匹配的位号
-
-    实现特殊匹配逻辑：
-    1. 当BOM中位号是U401，PDF中的位号是U401A/U401B等带字母后缀时，也允许匹配
-    2. 其他情况保持精确匹配，如B3202不允许匹配到FB3202
-    """
+    """精确匹配优先于字母后缀。一个 PDF 标识只归属一个 BOM 位号。"""
     page_num, page, ref_set, patterns, highlight_color, add_annotation, bom_info = page_data
+    text = page.get_text()
+    matches = {m: m for pattern in patterns["exact_patterns"] for m in pattern.findall(text)}
+    for pattern in patterns["suffix_patterns"]:
+        for match in pattern.findall(text):
+            if match in matches:
+                continue
+            for end in range(len(match)-1, 0, -1):
+                if not match[end].isalpha():
+                    break
+                base = match[:end]
+                if base in ref_set and base[0].isalpha():
+                    matches[match] = base
+                    break
+    found = set()
+    for match, ref in matches.items():
+        areas = _highlight_safe_ref(page, match, highlight_color)
+        if areas:
+            found.add(ref)
+            if add_annotation and ref in bom_info:
+                note = _annotation_text(ref, match, bom_info[ref])
+                for area in areas:
+                    annot = page.add_text_annot(area.br, note, icon="Note")
+                    annot.set_open(False)
+                    annot.update()
+    return page_num, found
 
-    # 获取页面文本
-    try:
-        text = page.get_text()
-
-        # 使用所有分块的正则表达式进行匹配
-        all_matches = set()  # 保存所有匹配到的原始位号
-        suffix_matches = {}  # 存储带后缀的匹配及其原始位号
-
-        # 使用精确匹配模式（所有位号都进行精确匹配）
-        for pattern in patterns['exact_patterns']:
-            try:
-                # 查找所有精确匹配
-                matches = pattern.findall(text)
-                if matches:
-                    for match in matches:
-                        if match in ref_set:  # 确保匹配的是我们需要的位号
-                            all_matches.add(match)
-            except Exception as pattern_error:
-                # 单个模式匹配失败不应影响整个处理
-                print(f"页面 {page_num} 的精确模式匹配失败: {str(pattern_error)}")
-
-        # 使用后缀匹配模式（仅用于字母开头的位号，如U401匹配U401A/U401B）
-        for pattern in patterns['suffix_patterns']:
-            try:
-                # 找到所有带后缀的匹配（如U401A, R302B等）
-                suffix_matches_found = pattern.findall(text)
-
-                if suffix_matches_found:
-                    for suffix_match in suffix_matches_found:
-                        # 找到匹配的原始位号（不带后缀）
-                        for ref in ref_set:
-                            # 确保ref是以字母开头，且suffix_match以ref开头
-                            if ref and ref[0].isalpha() and suffix_match.startswith(ref):
-                                # 确保匹配与位号的差异仅为字母后缀
-                                suffix = suffix_match[len(ref):]
-                                if suffix and suffix.isalpha():
-                                    all_matches.add(ref)  # 添加原始位号到匹配集合
-                                    suffix_matches[suffix_match] = ref  # 记录后缀匹配与原始位号的关系
-                                    break
-            except Exception as pattern_error:
-                # 单个模式匹配失败不应影响整个处理
-                print(f"页面 {page_num} 的后缀模式匹配失败: {str(pattern_error)}")
-
-        # 记录已找到的位号
-        found_refs = set()
-
-        # 高亮所有匹配实例 - 使用安全高亮函数
-        for ref in all_matches:
-            if ref in ref_set:
-                try:
-                    # 使用安全高亮函数处理原始位号
-                    highlighted_areas = _highlight_safe_ref(page, ref, highlight_color)
-
-                    # 如果成功高亮了位号，将其添加到找到的位号集合中
-                    if highlighted_areas:
-                        found_refs.add(ref)
-
-                        # 对成功高亮的区域添加注解（如果需要）
-                        if add_annotation and ref in bom_info:
-                            for inst in highlighted_areas:
-                                part_info = bom_info[ref]
-                                # 创建注解内容
-                                annot_content = f"位号: {ref}\n"
-
-                                if 'PN' in part_info and part_info['PN']:
-                                    annot_content += f"料号: {part_info['PN']}\n"
-
-                                if 'Description' in part_info and part_info['Description']:
-                                    annot_content += f"描述: {part_info['Description']}\n"
-
-                                # 确保厂商料号与制造商分开显示
-                                if 'MfrPN' in part_info and part_info['MfrPN'] and part_info['MfrPN'].strip():
-                                    annot_content += f"厂商料号: {part_info['MfrPN']}\n"
-
-                                # 确保制造商信息正确显示
-                                if 'Manufacturer' in part_info and part_info['Manufacturer'] and part_info['Manufacturer'].strip():
-                                    # 如果是注解的最后一项，不添加换行符
-                                    annot_content += f"制造商: {part_info['Manufacturer']}"
-
-                                # 创建文本注解
-                                info_annot = page.add_text_annot(
-                                    inst.br,  # 在高亮区域右下角添加注解
-                                    annot_content,
-                                    icon="Note"
-                                )
-                                # 设置注解默认关闭
-                                info_annot.set_open(False)
-                                info_annot.update()
-
-                    # 处理后缀匹配情况
-                    if ref and ref[0].isalpha():
-                        for suffix_match, orig_ref in suffix_matches.items():
-                            if orig_ref == ref and suffix_match != ref:
-                                # 对于每个后缀匹配，单独处理匹配和高亮
-                                suffix_areas = page.search_for(suffix_match)
-                                highlighted_suffix_areas = []
-
-                                for area in suffix_areas:
-                                    # 获取区域周围的文本
-                                    expanded_rect = fitz.Rect(area.x0 - 10, area.y0 - 2,
-                                                             area.x1 + 10, area.y1 + 2)
-                                    area_text = page.get_text("text", clip=expanded_rect)
-
-                                    # 验证这个区域包含的是完整的后缀匹配位号
-                                    pattern = r'(?:^|[^A-Za-z0-9])' + re.escape(suffix_match) + r'(?:[^A-Za-z0-9]|$)'
-                                    if re.search(pattern, area_text):
-                                        # 添加高亮
-                                        annot = page.add_highlight_annot(area)
-                                        annot.set_colors(stroke=highlight_color)
-                                        annot.update()
-                                        highlighted_suffix_areas.append(area)
-
-                                # 如果找到了后缀匹配，将原始位号添加到找到的位号集合
-                                if highlighted_suffix_areas and ref not in found_refs:
-                                    found_refs.add(ref)
-
-                                    # 对后缀匹配也添加注解
-                                    if add_annotation and ref in bom_info:
-                                        for inst in highlighted_suffix_areas:
-                                            part_info = bom_info[ref]
-                                            # 创建注解内容
-                                            annot_content = f"位号: {ref} (匹配: {suffix_match})\n"
-
-                                            if 'PN' in part_info and part_info['PN']:
-                                                annot_content += f"料号: {part_info['PN']}\n"
-
-                                            if 'Description' in part_info and part_info['Description']:
-                                                annot_content += f"描述: {part_info['Description']}\n"
-
-                                            # 确保厂商料号与制造商分开显示
-                                            if 'MfrPN' in part_info and part_info['MfrPN'] and part_info['MfrPN'].strip():
-                                                annot_content += f"厂商料号: {part_info['MfrPN']}\n"
-
-                                            # 确保制造商信息正确显示
-                                            if 'Manufacturer' in part_info and part_info['Manufacturer'] and part_info['Manufacturer'].strip():
-                                                annot_content += f"制造商: {part_info['Manufacturer']}"
-
-                                            # 创建文本注解
-                                            info_annot = page.add_text_annot(
-                                                inst.br,  # 在高亮区域右下角添加注解
-                                                annot_content,
-                                                icon="Note"
-                                            )
-                                            info_annot.set_open(False)
-                                            info_annot.update()
-                except Exception as highlight_error:
-                    # 高亮单个位号失败不应该导致整个页面处理失败
-                    print(f"高亮位号 {ref} 时出错: {str(highlight_error)}")
-
-        return page_num, found_refs
-
-    except Exception as e:
-        # 捕获页面处理中的任何异常，避免整个进程崩溃
-        print(f"处理页面 {page_num} 时发生错误: {str(e)}")
-        return page_num, set()  # 返回空结果集
 
 def set_windows_process_priority():
     """在Windows系统上设置进程优先级为低于正常"""
@@ -543,19 +379,18 @@ def set_windows_process_priority():
         except Exception as e:
             print(f"设置Windows进程优先级失败: {str(e)}")
 
-def pdf_processing_worker(pdf_path, ref_designators, num_threads, highlight_color, result_queue, progress_queue, add_annotation=False, bom_path=None, header_mapping=None):
+def pdf_processing_worker(pdf_path, ref_designators, num_threads, highlight_color, result_queue, progress_queue, add_annotation=False, bom_info=None):
     """
     在单独进程中处理PDF文件，支持BOM数据验证、替代料处理等增强功能
     Args:
         pdf_path: PDF文件路径
         ref_designators: 位号列表
-        num_threads: 线程数
+        num_threads: 兼容原调用参数。一个文档在同一子进程内顺序访问。
         highlight_color: 高亮颜色
         result_queue: 结果队列
         progress_queue: 进度队列
         add_annotation: 是否添加注解
-        bom_path: BOM文件路径
-        header_mapping: BOM表头映射字典
+        bom_info: 已按本次导入映射解析的位号信息
     """
     # 打印进程信息，帮助调试
     print(f"PDF处理子进程已启动 - PID: {os.getpid()}")
@@ -570,255 +405,53 @@ def pdf_processing_worker(pdf_path, ref_designators, num_threads, highlight_colo
         except Exception as e:
             print(f"设置进程优先级失败: {str(e)}")
 
-        start_time = time.time()
-
         # 初始化结果字典
         total_refs = len(ref_designators)
         found_refs = set()  # 使用集合存储已找到的位号，避免重复
 
-        # 加载BOM信息，用于添加注解
-        bom_info = {}
-        if add_annotation and bom_path:
-            try:
-                # 尝试加载BOM文件并提取每个位号对应的物料信息
-                # 检测真正的表头行，处理包含项目信息的BOM
-                detected_header_row = 0
-                try:
-                    # 读取Excel文件的前15行进行分析
-                    max_rows_to_check = 15
-                    # 获取文件扩展名
-                    file_ext = os.path.splitext(bom_path)[1].lower()
+        bom_info = bom_info or {}
 
-                    # 增强Excel文件读取，尝试不同引擎
-                    try:
-                        # 首先尝试openpyxl引擎（适用于.xlsx文件）
-                        df_preview = pd.read_excel(bom_path, engine='openpyxl', nrows=max_rows_to_check, header=None)
-                    except Exception as e1:
-                        print(f"使用openpyxl引擎读取预览失败: {str(e1)}")
-                        try:
-                            # 尝试xlrd引擎（适用于.xls文件）
-                            df_preview = pd.read_excel(bom_path, engine='xlrd', nrows=max_rows_to_check, header=None)
-                        except Exception as e2:
-                            print(f"使用xlrd引擎读取预览失败: {str(e2)}")
-                            # 使用默认引擎
-                            df_preview = pd.read_excel(bom_path, nrows=max_rows_to_check, header=None)
-
-                    # 统计每行非空单元格数量和关键词匹配
-                    row_scores = []
-                    for row_idx in range(min(max_rows_to_check, len(df_preview))):
-                        row = df_preview.iloc[row_idx]
-                        non_empty_cells = row.notna().sum()
-                        if non_empty_cells > 0:
-                            row_scores.append((row_idx, non_empty_cells))
-
-                    # 选择非空单元格最多的行作为表头
-                    if row_scores:
-                        detected_header_row = max(row_scores, key=lambda x: x[1])[0]
-                except Exception as e:
-                    print(f"检测表头行出错: {str(e)}")
-
-                # 读取BOM文件，使用适当的引擎
-                try:
-                    # 首先尝试openpyxl引擎（适用于.xlsx文件）
-                    df = pd.read_excel(bom_path, engine='openpyxl', header=detected_header_row, dtype=str)
-                except Exception as e1:
-                    print(f"使用openpyxl引擎读取BOM失败: {str(e1)}")
-                    try:
-                        # 尝试xlrd引擎（适用于.xls文件）
-                        df = pd.read_excel(bom_path, engine='xlrd', header=detected_header_row, dtype=str)
-                    except Exception as e2:
-                        print(f"使用xlrd引擎读取BOM失败: {str(e2)}")
-                        # 使用默认引擎
-                        df = pd.read_excel(bom_path, header=detected_header_row, dtype=str)
-
-                # 处理可能的NaN值
-                for col in df.columns:
-                    df[col] = df[col].astype(str).replace('nan', '')
-
-                # 确定关键列
-                ref_col = None
-                pn_col = None
-                desc_col = None
-                mfr_pn_col = None
-                mfr_col = None
-
-                # 使用传入的表头映射进行列匹配
-                if header_mapping:
-                    # 遍历所有列，与header_mapping中的关键词进行匹配
-                    for col in df.columns:
-                        col_str = str(col).lower()
-
-                        # 位号列
-                        if ref_col is None:
-                            for key in header_mapping.get('reference', []):
-                                if key.lower() in col_str:
-                                    ref_col = col
-                                    break
-
-                        # 料号列
-                        if pn_col is None:
-                            for key in header_mapping.get('pn', []):
-                                if key.lower() in col_str:
-                                    pn_col = col
-                                    break
-
-                        # 描述列
-                        if desc_col is None:
-                            for key in header_mapping.get('description', []):
-                                if key.lower() in col_str:
-                                    desc_col = col
-                                    break
-
-                        # 先尝试匹配制造商列（精确匹配以避免误识别）
-                        if mfr_col is None:
-                            for key in header_mapping.get('manufacturer', []):
-                                # 使用精确匹配或包含"名称"、"name"的关键词来减少误判
-                                if (key.lower() == col_str or
-                                    ("名称" in key.lower() and "名称" in col_str) or
-                                    ("name" in key.lower() and "name" in col_str)):
-                                    mfr_col = col
-                                    break
-
-                        # 再尝试匹配厂商料号列（避免与制造商列混淆）
-                        if mfr_pn_col is None:
-                            for key in header_mapping.get('mfr_pn', []):
-                                # 使用精确匹配或包含"料号"、"型号"等关键词
-                                if (key.lower() == col_str or
-                                    ("料号" in key.lower() and "料号" in col_str) or
-                                    ("pn" in key.lower() and "pn" in col_str) or
-                                    ("型号" in key.lower() and "型号" in col_str)):
-                                    mfr_pn_col = col
-                                    break
-                else:
-                    # 如果没有传入表头映射，则使用简化的默认匹配逻辑
-                    for col in df.columns:
-                        col_str = str(col).lower()
-                        # 位号列
-                        if any(key in col_str for key in ['reference', 'ref', 'designator', '位号']):
-                            ref_col = col
-                        # 料号列
-                        elif any(key in col_str for key in ['part number', 'pn', 'part no', '料号']):
-                            pn_col = col
-                        # 描述列
-                        elif any(key in col_str for key in ['description', 'desc', 'comment', '描述', '说明']):
-                            desc_col = col
-                        # 厂商料号列 - 使用更精确的匹配条件
-                        elif any(key in col_str for key in ['manufacturer part', 'mfr pn', 'part number']):
-                            mfr_pn_col = col
-                        # 制造商列 - 确保不被识别为厂商料号
-                        elif any(key in col_str for key in ['manufacturer name', 'mfr name', 'vendor name', '制造商名称', '厂商名称']) or (
-                            ('manufacturer' in col_str or 'mfr' in col_str or '制造商' in col_str or '厂商' in col_str) and
-                            not any(term in col_str for term in ['part', 'pn', 'p/n', '料号', '型号'])):
-                            mfr_col = col
-
-                # 如果找到位号列，提取物料信息
-                if ref_col is not None:
-                    for _, row in df.iterrows():
-                        # 获取位号
-                        ref_value = row[ref_col]
-                        if pd.isna(ref_value):
-                            continue
-
-                        # 处理位号（可能包含多个位号）
-                        ref_str = str(ref_value).strip()
-                        refs = [r.strip() for r in re.split(r'[,;，；\s]+', ref_str) if r.strip()]
-
-                        # 获取其他信息
-                        pn = row[pn_col] if pn_col is not None and not pd.isna(row[pn_col]) else ""
-                        desc = row[desc_col] if desc_col is not None and not pd.isna(row[desc_col]) else ""
-                        mfr_pn = row[mfr_pn_col] if mfr_pn_col is not None and not pd.isna(row[mfr_pn_col]) else ""
-                        mfr = row[mfr_col] if mfr_col is not None and not pd.isna(row[mfr_col]) else ""
-
-                        # 为每个位号添加信息
-                        for ref in refs:
-                            bom_info[ref] = {
-                                'PN': str(pn).strip(),
-                                'Description': str(desc).strip(),
-                                'MfrPN': str(mfr_pn).strip(),
-                                'Manufacturer': str(mfr).strip()
-                            }
-            except Exception as e:
-                print(f"加载BOM信息时出错: {str(e)}")
-                import traceback
-                traceback.print_exc()
-
-        # 打开PDF文件
-        doc = fitz.open(pdf_path)
-
-        # 统计总页数
-        page_count = len(doc)
-        progress_queue.put(("text", f"PDF共{page_count}页，开始处理...\n", False))
-
-        # 转换为集合以提高查找效率
+        failed_pages = []
         ref_set = set(ref_designators)
-
-        # 预编译正则表达式，支持字母后缀匹配
         patterns = prepare_regex_patterns(ref_designators)
-
-        # 要处理的页面和参数组合
-        page_tasks = []
-        for page_num in range(page_count):
-            try:
-                page = doc[page_num]
-                page_tasks.append((page_num + 1, page, ref_set, patterns, highlight_color, add_annotation, bom_info))
-            except Exception as e:
-                print(f"警告: 加载页面 {page_num + 1} 失败: {str(e)}")
-                continue
-
-        # 创建线程池
-        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = []
-            for task in page_tasks:
-                future = executor.submit(_process_page, task)
-                futures.append(future)
-
-            total_tasks = len(futures)
-            completed = 0
-
-            # 收集结果
-            for future in concurrent.futures.as_completed(futures):
+        # 在隔离进程内顺序处理各页，避免多个线程同时修改同一 PDF 文档。
+        with fitz.open(pdf_path) as doc:
+            if doc.needs_pass:
+                raise ValueError("PDF 已加密，请先另存为未加密的文件。")
+            page_count = len(doc)
+            for index in range(page_count):
                 try:
-                    page_num, found = future.result()
-                    found_refs.update(found)  # 合并找到的位号集合
+                    _, found = _process_page((index + 1, doc[index], ref_set, patterns,
+                                              highlight_color, add_annotation, bom_info))
+                    found_refs.update(found)
+                except Exception as exc:
+                    failed_pages.append(index + 1)
+                    progress_queue.put(("warning", f"第 {index + 1} 页处理失败，需复核。{exc}"))
+                progress_queue.put(("progress", (index + 1) * 100 / page_count))
 
-                    # 更新进度
-                    completed += 1
-                    progress_percentage = (completed / total_tasks) * 100
-                    progress_queue.put(("progress", progress_percentage))
-
-                    # 每10页或完成时报告
-                    if completed % 10 == 0 or completed == total_tasks:
-                        elapsed = time.time() - start_time
-                        remaining = (elapsed / completed) * (total_tasks - completed) if completed > 0 else 0
-                        progress_queue.put(("text", f"已处理 {completed}/{total_tasks} 页 "
-                                          f"({progress_percentage:.1f}%)，"
-                                          f"已用时 {int(elapsed/60)}分{int(elapsed%60)}秒，"
-                                          f"预计剩余 {int(remaining/60)}分{int(remaining%60)}秒\n", False))
-                except Exception as e:
-                    print(f"处理结果时出错: {str(e)}")
-
-        # 保存修改后的PDF
-        output_pdf = pdf_path.replace(".pdf", "_标注.pdf")
-        if os.path.exists(output_pdf):
-            # 如果文件已存在，添加时间戳
-            timestamp = time.strftime("%Y%m%d%H%M%S")
-            output_pdf = pdf_path.replace(".pdf", f"_标注_{timestamp}.pdf")
-
-        doc.save(output_pdf)
-        doc.close()
+            output_pdf = None
+            if len(failed_pages) < page_count:
+                stem = os.path.splitext(pdf_path)[0]
+                output_pdf = f"{stem}_标注.pdf"
+                if os.path.exists(output_pdf):
+                    output_pdf = f"{stem}_标注_{time.time_ns()}.pdf"
+                doc.save(output_pdf)
 
         # 清理内存
         import gc
         gc.collect()
 
         # 计算未找到的位号
-        not_found = list(set(ref_designators) - found_refs)
+        unmatched = sorted(ref_set - found_refs)
+        not_found = [] if failed_pages else unmatched
 
         # 将结果放入队列
         result = {
             'total': total_refs,
             'found': len(found_refs),
             'not_found': not_found,
+            'pending': unmatched if failed_pages else [],
+            'failed_pages': failed_pages,
             'output_pdf': output_pdf
         }
 
@@ -1242,6 +875,7 @@ class BOMCheckerApp:
 
         # 设置变量
         self.bom_path = ""
+        self._import_options = {}
         self.pdf_path = ""
         self.output_pdf_path = None
 
@@ -1738,7 +1372,7 @@ class BOMCheckerApp:
             'reference': ['Reference', 'Ref', '位号', '元件位号', '器件位号', '元件编号', '参考标识符'],
             'pn': ['Part Number', 'PartNumber', 'PN', 'P/N', '料号', '物料编码', '物料编号', '型号'],
             'part': ['Type', 'Value', '元件类型', '器件类型', '组件类型', '类型'],
-            'quantity': ['Quantity', 'QTY', 'Qty', 'Number', '数量', '用量', '元件数量', '元件用量'],
+            'quantity': ['Quantity', 'QTY', 'Qty', '数量', '用量', '元件数量', '元件用量'],
             'description': ['Description', 'Desc', 'Note', '描述', '说明', '备注', '注释', '规格'],
             'mfr_pn': [
                 # 英文别名 - 精确匹配
@@ -2122,23 +1756,46 @@ class BOMCheckerApp:
         self.result_text.insert('end', """欢迎使用BOM检查工具！
 
 使用步骤：
-1. 选择BOM文件（Excel格式）
-2. 选择PDF文件
-3. 选择高亮颜色和处理线程数
-4. 点击"开始检查"按钮
+1. 选择 BOM，预览工作表和列映射。
+2. 确认位号范围及不贴装规则。无须核对原理图时可跳过 PDF。
+3. 按需选择 PDF 和高亮颜色。
+4. 点击“开始检查”。
 
-检查完成后，将生成标记了所有BOM位号的PDF文件。""", 'info')
+不贴装物料单独列出，PDF 只核对应装位号。""", 'info')
         self.result_text.config(state='disabled')  # 初始设为只读
 
+    def _invalidate_results(self):
+        self.output_pdf_path = None
+        self.current_results = None
+        self._set_pdf_result_buttons_state(False)
+        self.save_results_button.config(state="disabled")
+        self._update_result_text("", True)
+
     def select_bom(self):
-        filepath = filedialog.askopenfilename(filetypes=[("Excel文件", "*.xlsx;*.xls")])
+        if self.processing:
+            return
+        filepath = filedialog.askopenfilename(filetypes=FILE_TYPES)
         if filepath:
+            from bom_toolbox_core.import_preview import choose_options
+            try:
+                options = choose_options(self.master, filepath, self.bom_header_mapping)
+            except Exception as exc:
+                messagebox.showerror("BOM 导入预览失败", str(exc), parent=self.master.winfo_toplevel())
+                return
+            if options is None:
+                return
+            self._invalidate_results()
+            self._import_options = {os.path.abspath(filepath): options}
             self.bom_path = filepath
             self.bom_label.config(text=filepath)  # 显示完整路径
             self._update_status("已选择BOM文件", self.success_color)
 
     def clear_bom_file(self):
+        if self.processing:
+            return
+        self._invalidate_results()
         self.bom_path = ""
+        self._import_options = {}
         self.bom_label.config(text="未选择文件")
         self._update_status("已清空BOM文件", self.text_color)
 
@@ -2306,7 +1963,7 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
 ────────────────────────────────────────
 
 【BOM文件要求】
-• 格式：支持Excel文件（.xlsx, .xls）
+• 格式：支持 .xlsx、.xls、.xlsm、.csv 和 .tsv
 • 必需列：位号列（Reference Designator）
 • 推荐列：料号、厂商料号、数量、描述
 • 数据处理：
@@ -2505,15 +2162,20 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
     # 统计功能已移除
 
     def select_pdf(self):
+        if self.processing:
+            return
         filepath = filedialog.askopenfilename(filetypes=[("PDF文件", "*.pdf")])
         if filepath:
+            self._invalidate_results()
             self.pdf_path = filepath
             self.pdf_label.config(text=filepath)  # 显示完整路径
             self._update_status("已选择PDF文件", self.success_color)
 
     def clear_pdf_file(self):
+        if self.processing:
+            return
+        self._invalidate_results()
         self.pdf_path = ""
-        self.output_pdf_path = None
         self.pdf_label.config(text="未选择文件")
         self._set_pdf_result_buttons_state(False)
         self._update_status("已清空PDF文件", self.text_color)
@@ -2543,352 +2205,30 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             # 状态更新
             self._update_status("解析BOM文件...")
 
-            # 检测文件类型
-            file_ext = os.path.splitext(self.bom_path)[1].lower()
-
-            # 使用pandas读取文件
-            if file_ext == '.csv':
-                # 尝试自动检测编码
-                encoding = 'utf-8'  # 默认编码
-                try:
-                    if chardet is not None:
-                        with open(self.bom_path, 'rb') as f:
-                            result = chardet.detect(f.read())
-                            if result['confidence'] > 0.7:
-                                encoding = result['encoding']
-                    else:
-                        # 如果chardet模块不可用，尝试使用常见编码
-                        for enc in ['utf-8', 'gbk', 'gb18030', 'latin1']:
-                            try:
-                                with open(self.bom_path, 'r', encoding=enc) as f:
-                                    f.read(100)  # 尝试读取前100个字符
-                                encoding = enc
-                                break
-                            except UnicodeDecodeError:
-                                continue
-                except:
-                    # 如果检测失败，使用默认编码
-                    pass
-
-                # 尝试读取CSV文件
-                try:
-                    df = pd.read_csv(self.bom_path, encoding=encoding, dtype=str)
-                except UnicodeDecodeError:
-                    # 如果UTF-8解码失败，尝试其他常见编码
-                    success = False
-                    for enc in ['gbk', 'gb18030', 'latin1', 'iso-8859-1']:
-                        try:
-                            df = pd.read_csv(self.bom_path, encoding=enc, dtype=str)
-                            success = True
-                            break
-                        except UnicodeDecodeError:
-                            continue
-
-                    if not success:
-                        # 如果所有编码都失败
-                        raise UnicodeDecodeError("UTF-8", b"", 0, 1, "无法使用常见编码解析CSV文件")
-
-            elif file_ext in ['.xls', '.xlsx']:
-                # 尝试读取Excel文件
-                try:
-                    # 增强Excel文件读取，尝试不同引擎
-                    try:
-                        # 首先尝试openpyxl引擎（适用于.xlsx文件），强制将所有列转换为字符串类型
-                        df = pd.read_excel(self.bom_path, engine='openpyxl', dtype=str)
-                    except Exception as e1:
-                        print(f"使用openpyxl引擎读取失败: {str(e1)}")
-                        try:
-                            # 尝试xlrd引擎（适用于.xls文件），强制将所有列转换为字符串类型
-                            df = pd.read_excel(self.bom_path, engine='xlrd', dtype=str)
-                        except Exception as e2:
-                            print(f"使用xlrd引擎读取失败: {str(e2)}")
-                            # 使用默认引擎，强制将所有列转换为字符串类型
-                            df = pd.read_excel(self.bom_path, dtype=str)
-
-                    print(f"成功读取Excel文件，列数: {len(df.columns)}，前5列: {list(df.columns)[:5]}")
-
-                    # 如果Excel有多个工作表，尝试找到包含位号信息的工作表
-                    if 'Reference' not in df.columns and 'PN' not in df.columns:
-                        # 添加中文列名检查
-                        cn_ref_names = ['位号', '元件位号', '参考号']
-                        cn_pn_names = ['料号', '型号', '物料编码']
-
-                        # 检查是否有中文列名
-                        has_cn_columns = any(col in df.columns for col in cn_ref_names + cn_pn_names)
-
-                        if not has_cn_columns:
-                            print("未在第一个工作表中找到标准列名，尝试检查其他工作表...")
-                            # 尝试逐个读取工作表，直到找到包含Reference或PN的那个
-                            try:
-                                xl = pd.ExcelFile(self.bom_path)
-                                sheet_names = xl.sheet_names
-                                print(f"Excel文件包含 {len(sheet_names)} 个工作表: {sheet_names}")
-
-                                sheet_found = False
-                                for sheet_name in sheet_names:
-                                    try:
-                                        sheet_df = pd.read_excel(self.bom_path, sheet_name=sheet_name, dtype=str)
-                                        print(f"  检查工作表 '{sheet_name}' 的列名")
-
-                                        # 检查标准英文列名
-                                        if 'Reference' in sheet_df.columns or 'PN' in sheet_df.columns:
-                                            df = sheet_df
-                                            sheet_found = True
-                                            print(f"  在工作表 '{sheet_name}' 中找到标准列名")
-                                            break
-
-                                        # 检查中文列名
-                                        if any(col in sheet_df.columns for col in cn_ref_names + cn_pn_names):
-                                            df = sheet_df
-                                            sheet_found = True
-                                            print(f"  在工作表 '{sheet_name}' 中找到中文列名")
-                                            break
-                                    except Exception as e:
-                                        print(f"  读取工作表 '{sheet_name}' 时出错: {str(e)}")
-                                        continue
-                                                           # 未找到工作表时处理
-                                if not sheet_found:
-                                    print("未找到包含标准列名的工作表，将尝试智能识别列名")
-                                    # 不再显示此警告信息，程序会自动尝试智能识别
-                                    # self._update_result_text("⚠️ 注意: 未在Excel工作表中找到标准列名，将尝试智能识别列名\n", False, 'warning')
-
-                            except Exception as e:
-                                print(f"读取工作表时出错: {str(e)}")
-                                return False
-                        else:
-                            print("在第一个工作表中找到标准列名")
-                except Exception as e:
-                    error_msg = str(e)
-                    # 使用非阻塞错误显示，允许继续尝试其他方法
-                    self._show_error(f"读取Excel文件出错: {error_msg}", show_dialog=False)
-                    self._update_result_text("将尝试备用方法继续处理...\n", False, 'info')
-            else:
-                self._show_error(f"不支持的文件类型: {file_ext}")
-                return False
-
-            # 推测标题行
-            # 有时Excel文件的实际标题行不是第一行，需要推测
-            header_row = self._detect_header_row(self.bom_path)
-            if header_row > 0:
-                if file_ext == '.csv':
-                    df = pd.read_csv(self.bom_path, header=header_row, dtype=str)
-                else:
-                    df = pd.read_excel(self.bom_path, header=header_row, dtype=str)
-
-            # 检查是否有有效数据
-            if df.empty:
-                self._update_result_text("BOM文件中没有发现有效数据。\n", False, 'warning')
-                return False
-
-            # 识别关键列
-            required_columns = ['PN', 'Reference']
-            optional_columns = ['Item', 'Quantity', 'MfrPN']
-
-            # 保存原始列名映射
-            self.original_columns = {}
-
-            # 检查是否有所需的列
-            missing_columns = []
-
-            # 加载已保存的列映射
-            # 使用self.bom_header_mapping而不是self.header_mapping
-            column_mapping = {}
-            if hasattr(self, 'bom_header_mapping') and isinstance(self.bom_header_mapping, dict):
-                column_mapping = self.bom_header_mapping
-
-            # 检查并识别所需的列
-            for col in required_columns + optional_columns:
-                print(f"正在处理列: {col}")
-
-                # 直接精确匹配
-                if col in df.columns:
-                    self.original_columns[col] = col
-                    print(f"  精确匹配成功: {col}")
+            options = getattr(self, "_import_options", {}).get(os.path.abspath(self.bom_path))
+            table = read_table(self.bom_path, self.bom_header_mapping, manual=True, options=options)
+            self._update_result_text(f"已识别{table.location}\n", False, 'info')
+            names = {"pn": "PN", "reference": "Reference", "item": "Item", "quantity": "Quantity",
+                     "mfr_pn": "MfrPN", "description": "Description", "manufacturer": "Manufacturer"}
+            for key in ("pn", "reference"):
+                if key in table.columns:
                     continue
-
-                # 尝试使用用户定义的映射
-                found = False
-
-                # 获取当前列类型的所有可能的列名
-                col_type = col.lower()
-                # 处理特殊的列名映射
-                if col_type == 'mfrpn':
-                    col_type = 'mfr_pn'  # 映射到配置文件中的键名
-                possible_headers = column_mapping.get(col_type, [])
-                print(f"  查找列类型 '{col_type}' 的映射，找到 {len(possible_headers)} 个候选: {possible_headers[:5]}...")
-
-                # 逐个检查是否有匹配的列名
-                for header in possible_headers:
-                    print(f"    检查候选: '{header}'")
-                    # 检查列名是否存在于df.columns中
-                    if header in df.columns:
-                        # 重命名列
-                        df = df.rename(columns={header: col})
-                        self.original_columns[col] = header
-                        found = True
-                        print(f"    精确匹配成功: '{header}' -> {col}")
-                        break
-
-                    # 如果不是精确匹配，尝试模糊匹配
-                    for df_col in df.columns:
-                        df_col_str = str(df_col).lower()
-                        header_str = str(header).lower()
-
-                        # 检查列名是否包含在df_col中
-                        if header_str in df_col_str:
-                            df = df.rename(columns={df_col: col})
-                            self.original_columns[col] = df_col
-                            found = True
-                            print(f"    模糊匹配成功: '{df_col}' (包含 '{header}') -> {col}")
-                            break
-
-                    if found:
-                        break
-
-                if found:
-                    continue
-
-                # 尝试模糊匹配
-                print(f"  开始模糊匹配...")
-                possible_matches = []
-                for c in df.columns:
-                    # 忽略空列
-                    if not c or str(c).strip() == '':
-                        continue
-
-                    # 如果已经映射了，跳过
-                    if c in [self.original_columns.get(k, None) for k in self.original_columns]:
-                        continue
-
-                    c_str = str(c).lower()
-
-                    # 检查是否为常见的列名别名
-                    if col == 'PN':
-                        pn_aliases = ['pn', 'partnumber', 'part number', 'part-number', 'part_number', 'material',
-                                    'materialno', 'material no', 'material-no', 'material_no', 'material number',
-                                    'part no', 'partno', 'part-no', 'part_no', 'p/n', 'p-n', 'p_n']
-                        if any(alias in c_str for alias in pn_aliases) or 'p' == c_str or 'pn' == c_str:
-                            possible_matches.append((c, 1))
-
-                    elif col == 'Reference':
-                        ref_aliases = ['reference', 'refdes', 'ref des', 'ref-des', 'ref_des', 'location',
-                                    'position', 'designator', 'ref', 'refdes', 'reference designator',
-                                    'designators', 'references', 'positions', 'locations', 'componet', 'component']
-                        if any(alias in c_str for alias in ref_aliases):
-                            possible_matches.append((c, 1))
-
-                    elif col == 'Item':
-                        item_aliases = ['item', 'itemno', 'item no', 'item-no', 'item_no', 'item number',
-                                      'part', 'component']
-                        if any(alias in c_str for alias in item_aliases):
-                            possible_matches.append((c, 1))
-
-                    elif col == 'Quantity':
-                        qty_aliases = ['quantity', 'qty', 'amount', 'count', 'num', 'number', 'q', 'quant']
-                        if any(alias in c_str for alias in qty_aliases):
-                            possible_matches.append((c, 1))
-
-                    elif col == 'MfrPN':
-                        print(f"    检查MfrPN列，当前列名: '{c}' (小写: '{c_str}')")
-                        mfrpn_aliases = [
-                            # 英文别名
-                            'mfrpn', 'manufacturer part number', 'mfr part number', 'mfr-pn', 'mfr_pn',
-                            'manufacturer partnumber', 'mpn', 'm/p/n', 'm-p-n', 'vendor pn', 'vendorpn',
-                            'factory pn', 'factory-pn', 'factory_pn', 'manufacturer pn', 'mfrpartnumber',
-                            'manuf. p/n', 'mfg p/n', 'factory part number', 'mfg part number',
-                            'supplier pn', 'supplier part number', 'vendor part number', 'vendor partnumber',
-                            'mfr part no', 'manufacturer part no', 'mfg part no', 'supplier part no',
-                            'vendor part no', 'factory part no', 'original part number', 'oem part number',
-                            'component part number', 'device part number', 'chip part number',
-                            # 特殊格式
-                            'manufacturer p/n', 'manuf p/n', 'mfr p/n', 'mfg p/n',
-                            # 中文别名
-                            '厂商料号', '厂家料号', '制造商料号', '供应商料号', '原厂料号', '厂商型号',
-                            '厂家型号', '制造商型号', '供应商型号', '原厂型号', '厂商编号', '厂家编号',
-                            '制造商编号', '供应商编号', '原厂编号', '厂商物料号', '厂家物料号',
-                            '制造商物料号', '供应商物料号', '原厂物料号', '器件料号', '器件型号',
-                            '芯片料号', '芯片型号', '元件料号', '元件型号', '零件料号', '零件型号'
-                        ]
-                        # 检查是否匹配任何别名
-                        for alias in mfrpn_aliases:
-                            if alias in c_str:
-                                print(f"      匹配到别名: '{alias}' 在 '{c_str}' 中")
-                                possible_matches.append((c, 1))
-                                break
-
-                # 如果有匹配项，选择第一个
-                if possible_matches:
-                    best_match = sorted(possible_matches, key=lambda x: x[1], reverse=True)[0][0]
-                    df = df.rename(columns={best_match: col})
-                    self.original_columns[col] = best_match
-                    print(f"  模糊匹配成功: '{best_match}' -> {col}")
-                else:
-                    print(f"  未找到匹配项")
-                    # 如果没有匹配项，对于必需列标记为缺失
-                    if col in required_columns:
-                        missing_columns.append(col)
-
-            # 如果缺少必要的列，请用户手动指定
-            if missing_columns:
-                for col in missing_columns:
-                    selected_col_info = self.ask_user_for_column(list(df.columns), col.lower())
-                    # 检查selected_col_info的类型和内容
-                    if isinstance(selected_col_info, tuple) and len(selected_col_info) == 2:
-                        selected_col, remember = selected_col_info
-                    else:
-                        selected_col = selected_col_info  # 向后兼容
-                        remember = False
-
-                    if selected_col:
-                        df = df.rename(columns={selected_col: col})
-                        self.original_columns[col] = selected_col
-
-                        # 如果用户选择记住这个选择，则添加到表头映射并保存
-                        if remember:
-                            # 将列名转换为小写以便于匹配
-                            column_type = col.lower()
-                            # 处理特殊的列名映射
-                            if column_type == 'mfrpn':
-                                column_type = 'mfr_pn'  # 映射到配置文件中的键名
-
-                            # 定义列类型的中文名称
-                            column_titles = {
-                                'reference': "位号列",
-                                'pn': "料号列",
-                                'description': "描述列",
-                                'manufacturer': "制造商列",
-                                'mfr_pn': "厂商料号列",
-                                'part': "元件类型列",
-                                'quantity': "数量列"
-                            }
-
-                            # 确保表头映射字典中有对应的键
-                            if column_type not in self.bom_header_mapping:
-                                self.bom_header_mapping[column_type] = []
-
-                            # 如果选择的列名不在映射列表中，则添加
-                            if selected_col not in self.bom_header_mapping[column_type]:
-                                self.bom_header_mapping[column_type].append(selected_col)
-                                # 保存更新后的映射
-                                self.save_header_mapping()
-                                self._update_result_text(f"已将 '{selected_col}' 添加到{column_titles.get(column_type, column_type)}映射\n", False, 'info')
-                    else:
-                        self._show_error(f"无法继续，因为缺少必要的列: {', '.join(missing_columns)}")
-                        return False
-
-            # 输出表头映射结果，特别关注厂商料号列
-            print(f"表头映射完成，映射后的列名: {list(df.columns)}")
-            if 'MfrPN' in df.columns:
-                print(f"成功识别厂商料号列: MfrPN")
-                # 显示前几个厂商料号样本
-                sample_mfrpns = df['MfrPN'].dropna().head(5).tolist()
-                print(f"厂商料号样本: {sample_mfrpns}")
-            else:
-                print("警告: 未能识别厂商料号列，可能的原因:")
-                print("  1. BOM文件中没有厂商料号列")
-                print("  2. 厂商料号列的表头名称不在预设的别名列表中")
-                print(f"  3. 当前BOM文件的列名: {list(df.columns)}")
-                print("  建议检查表头映射设置或手动配置厂商料号列映射")
+                candidates = [c for c in table.data if c not in table.columns.values()]
+                if not candidates:
+                    raise ValueError(f"{table.location} 缺少 {names[key]} 列，请检查表头映射。")
+                selected, remember = self.ask_user_for_column(candidates, key)
+                if not selected:
+                    self._update_status("已取消列选择")
+                    return False
+                table.columns[key] = selected
+                if remember:
+                    self.bom_header_mapping.setdefault(key, []).insert(0, selected)
+                    self.save_header_mapping()
+            self.original_columns = {name: table.columns[k] for k, name in names.items() if k in table.columns}
+            self.bom_location = table.location
+            # 只将确认的列用于检查。忽略的列即使同名也不能覆盖用户选择。
+            selected_data = table.data.loc[:, list(self.original_columns.values())]
+            df = standardize(replace(table, data=selected_data), names)
 
             # 验证BOM数据
             self.validation_results, self.ref_list = self._validate_bom_data(df)
@@ -2916,472 +2256,159 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             logging.error(f"解析BOM出错: {error_msg}", exc_info=True)
             return False
 
+    @staticmethod
+    def _bom_records(frame):
+        """检查、PDF 使用同一源行与贴装状态，避免空行或重复表头造成错位。"""
+        source_rows = frame.attrs.get("source_rows")
+        dnp = set(frame.attrs.get("dnp_rows", ()))
+        if source_rows is None or len(source_rows) != len(frame):
+            if dnp:
+                raise ValueError("不贴装行与原始行号未对齐，请重新导入。")
+            source_rows = range(2, len(frame) + 2)
+        if dnp and not dnp.issubset(source_rows):
+            raise ValueError("未找到指定的不贴装行，请重新导入。")
+        for line, row in zip(source_rows, frame.fillna("").to_dict("records")):
+            yield line, row, line in dnp
+
     def _validate_bom_data(self, bom_data):
-        """验证BOM数据，检查重复料号、重复位号、替代料关系和位号数量"""
-        # 结果存储
-        validation_results = {
-            'duplicate_pns': [],         # 重复料号
-            'duplicate_refs': [],        # 重复位号（非替代料）
-            'duplicate_mfrpns': [],      # 重复厂商料号
-            'quantity_mismatch': [],     # 位号数量不匹配
-            'alternative_parts': {}      # 替代料关系
+        """按源行核对数量与位号。替代关系只对同一位号的实际出现行生效。"""
+
+        checks = {
+            "duplicate_pns": [], "duplicate_mfrpns": [], "duplicate_mfrpns_detailed": [],
+            "duplicate_refs": [], "quantity_mismatch": [], "invalid_quantity": [],
+            "missing_pn": [], "missing_reference": [], "alternative_parts": {},
+            "has_quantity": "Quantity" in bom_data, "issues": {},
+            "dnp_rows": [], "all_dnp": False,
         }
+        by_pn, by_mfr, by_ref = defaultdict(list), defaultdict(list), defaultdict(list)
+        base_groups = defaultdict(list)
 
-        # 预处理：清理数据并确保所有列都是字符串类型
-        bom_data = bom_data.fillna('')
+        def issue(title, records, target, detail):
+            # UI、TXT 和 Excel 共用问题明细，保留源行，避免展示上限影响导出。
+            lines = "、".join(dict.fromkeys(str(rec["line"]) for rec in records))
+            items = "、".join(dict.fromkeys(rec["item"] for rec in records if rec["item"]))
+            checks["issues"].setdefault(title, []).append((lines, items, target, detail))
 
-        # 确保关键列是字符串类型
-        for col in ['PN', 'Reference', 'Item', 'MfrPN']:
-            if col in bom_data.columns:
-                bom_data[col] = bom_data[col].astype(str)
-                # 将"nan"字符串替换为空字符串
-                bom_data[col] = bom_data[col].replace('nan', '')
+        for line, row, dnp in self._bom_records(bom_data):
+            pn = str(row.get("PN", "")).strip()
+            item = str(row.get("Item", "")).strip()
+            mfr = str(row.get("MfrPN", "")).strip()
+            refs = split_refs(row.get("Reference", ""))
+            qty = str(row.get("Quantity", "")).strip()
+            rec = dict(line=line, pn=pn, item=item, refs=refs, quantity=qty)
+            if not pn:
+                checks["missing_pn"].append(rec)
+                issue("缺少料号", [rec], "、".join(refs), "请补全料号")
+            if not refs:
+                checks["missing_reference"].append(rec)
+                if dnp:
+                    issue("不贴装物料缺少位号", [rec], pn, "请核实不贴装的位号")
+                else:
+                    issue("无位号物料待复核", [rec], pn, f"原数量 {qty or '空'}，请确认是否为辅料或漏填位号")
+            if dnp:
+                checks["dnp_rows"].append(rec)
+                continue
+            if pn:
+                by_pn[pn].append(rec)
+            if mfr.casefold() not in {"", "none", "nan", "-", "n/a"}:
+                by_mfr[mfr].append(rec)
+            for ref in refs:
+                by_ref[ref].append(rec)
 
-        # 用于存储处理后的所有唯一位号
-        processed_refs = set()
+            match = re.fullmatch(r"([0-9]+)\.([0-9]+)", item)
+            if match and pn:
+                rec["base"], rec["sub"] = match.groups()
+                base_groups[rec["base"]].append(rec)
 
-        # 识别替代料关系 - 这是关键点
-        alternative_groups = {}  # 存储替代料组
-
-        # 创建一个料号到Item的映射
-        pn_to_item_map = {}
-        # 创建一个Item到PN的映射（一个Item可能对应多个PN）
-        item_to_pns_map = {}
-
-        # 先创建料号到Item的映射，方便后续快速查找
-        if 'PN' in bom_data.columns and 'Item' in bom_data.columns:
-            for _, row in bom_data.iterrows():
-                pn = str(row.get('PN', '')).strip()
-                item = str(row.get('Item', '')).strip()
-                if pn and item:
-                    pn_to_item_map[pn] = item
-                    if item not in item_to_pns_map:
-                        item_to_pns_map[item] = []
-                    if pn not in item_to_pns_map[item]:
-                        item_to_pns_map[item].append(pn)
-
-        # 保存为类属性，以便在结果显示时使用
-        self.pn_to_item_map = pn_to_item_map
-
-        # 1. 识别替代料关系 - 基于Item格式（改进版本）
-        if 'Item' in bom_data.columns:
-            # 收集所有带有替代格式的Item (例如: 40.1, 40.2, ...)
-            items_with_parts = {}
-            for item in item_to_pns_map.keys():
-                if '.' in item:
-                    try:
-                        # 尝试拆分基础编号和替代号，例如从"40.1"提取"40"
-                        parts = item.split('.')
-                        if len(parts) == 2:  # 确保格式正确（只有一个小数点）
-                            base_item = parts[0]
-                            sub_item = parts[1]
-                            # 确保基础编号和子编号都是数字或合理的格式
-                            if (base_item.isdigit() or base_item.replace('R', '').replace('C', '').replace('L', '').isdigit()) and sub_item.isdigit():
-                                if base_item not in items_with_parts:
-                                    items_with_parts[base_item] = []
-                                items_with_parts[base_item].append(item)
-                    except Exception:
-                        pass  # 忽略格式不符合的项
-
-            # 整理并保存替代料组信息
-            for base_item, items in items_with_parts.items():
-                if len(items) > 1:  # 只有当有多个替代项时才算作替代料组
-                    alternative_groups[base_item] = items
-
-            # 更新validation_results
-            validation_results['alternative_parts'] = alternative_groups
-
-        # 2. 检查重复料号
-        if 'PN' in bom_data.columns:
-            # 确保PN列被转换为字符串类型
-            bom_data['PN'] = bom_data['PN'].astype(str)
-            valid_pns = bom_data[bom_data['PN'].notna() & (bom_data['PN'].str.strip() != '')]['PN'].str.strip()
-            pn_counts = valid_pns.value_counts()
-            duplicate_pns = [pn for pn, count in pn_counts.items() if count > 1 and pn]
-
-            if duplicate_pns:
-                validation_results['duplicate_pns'] = duplicate_pns
-
-        # 检查重复厂商料号 - 增强版本
-        if 'MfrPN' in bom_data.columns:
-            print(f"开始检查重复厂商料号，MfrPN列存在，共有 {len(bom_data)} 行数据")
-
-            # 确保MfrPN列被转换为字符串类型
-            bom_data['MfrPN'] = bom_data['MfrPN'].astype(str)
-
-            # 更严格的数据清洗：去除空值、nan字符串、纯空格等
-            valid_mfrpns_mask = (
-                bom_data['MfrPN'].notna() &
-                (bom_data['MfrPN'].str.strip() != '') &
-                (bom_data['MfrPN'].str.lower() != 'nan') &
-                (bom_data['MfrPN'].str.lower() != 'none') &
-                (bom_data['MfrPN'].str.strip() != '-') &
-                (bom_data['MfrPN'].str.strip() != 'n/a')
-            )
-
-            # 提取有效的厂商料号并去除前后空格
-            valid_mfrpns = bom_data[valid_mfrpns_mask]['MfrPN'].str.strip()
-            print(f"有效厂商料号数量: {len(valid_mfrpns)}")
-
-            # 统计厂商料号出现次数
-            mfrpn_counts = valid_mfrpns.value_counts()
-            print(f"唯一厂商料号数量: {len(mfrpn_counts)}")
-
-            # 找出重复的厂商料号（出现次数大于1）
-            duplicate_mfrpns_basic = [mfrpn for mfrpn, count in mfrpn_counts.items() if count > 1 and mfrpn]
-            print(f"发现重复厂商料号数量: {len(duplicate_mfrpns_basic)}")
-
-            # 进一步分析重复厂商料号，考虑替代料关系
-            duplicate_mfrpns_detailed = []
-
-            if duplicate_mfrpns_basic:
-                print("开始详细分析重复厂商料号...")
-                for mfrpn in duplicate_mfrpns_basic:
-                    print(f"  分析厂商料号: {mfrpn}")
-
-                    # 获取使用该厂商料号的所有行
-                    mfrpn_rows = bom_data[bom_data['MfrPN'].str.strip() == mfrpn]
-                    print(f"    该厂商料号出现在 {len(mfrpn_rows)} 行中")
-
-                    # 收集相关的料号和Item信息
-                    related_pns = []
-                    related_items = []
-                    related_refs = []
-
-                    for _, row in mfrpn_rows.iterrows():
-                        pn = str(row.get('PN', '')).strip()
-                        item = str(row.get('Item', '')).strip()
-                        ref = str(row.get('Reference', '')).strip()
-
-                        if pn and pn not in related_pns:
-                            related_pns.append(pn)
-                        if item and item not in related_items:
-                            related_items.append(item)
-                        if ref:
-                            # 拆分位号
-                            refs = [r.strip() for r in re.split(r'[,;，；\s]+', ref) if r.strip()]
-                            related_refs.extend(refs)
-
-                    print(f"    相关料号: {related_pns}")
-                    print(f"    相关Item: {related_items}")
-
-                    # 检查是否为替代料关系
-                    is_alternative_group = False
-                    if len(related_items) > 1:
-                        # 检查Item是否符合替代料格式（如40.1, 40.2等）
-                        items_with_format = [item for item in related_items if '.' in item]
-                        print(f"    带格式的Item: {items_with_format}")
-
-                        # 只有当所有Item都有格式（包含小数点）时才进行替代料判断
-                        if len(items_with_format) == len(related_items) and len(items_with_format) > 1:
-                            try:
-                                base_items = set()
-                                for item in items_with_format:
-                                    base_item = item.split('.')[0]
-                                    base_items.add(base_item)
-                                print(f"    基础Item: {base_items}")
-                                # 只有当所有Item都有相同的基础编号时，才认为是替代料组
-                                if len(base_items) == 1:
-                                    is_alternative_group = True
-                                    print(f"    判定为替代料组")
-                                else:
-                                    print(f"    基础Item不同，不是替代料组")
-                            except Exception:
-                                print(f"    解析Item格式出错，不是替代料组")
-                        else:
-                            print(f"    不是所有Item都有格式或数量不足，不是替代料组")
-
-                    # 记录重复厂商料号的详细信息
-                    duplicate_info = {
-                        'mfrpn': mfrpn,
-                        'count': len(mfrpn_rows),
-                        'related_pns': related_pns,
-                        'related_items': related_items,
-                        'related_refs': list(set(related_refs)),  # 去重
-                        'is_alternative': is_alternative_group
-                    }
-
-                    duplicate_mfrpns_detailed.append(duplicate_info)
-
-                # 保存详细的重复厂商料号信息
-                validation_results['duplicate_mfrpns'] = duplicate_mfrpns_basic
-                validation_results['duplicate_mfrpns_detailed'] = duplicate_mfrpns_detailed
-                print(f"重复厂商料号检查完成，共发现 {len(duplicate_mfrpns_basic)} 个重复")
-            else:
-                print("未发现重复厂商料号")
-        else:
-            print("BOM数据中未找到MfrPN列，跳过重复厂商料号检查")
-
-        # 创建一个位号到物料列表的映射
-        ref_to_pns_map = {}
-
-        # 处理位号和检查数量匹配
-        if 'Reference' in bom_data.columns:
-            for idx, row in bom_data.iterrows():
-                refs_str = str(row['Reference']).strip()
-                pn = str(row.get('PN', '')).strip()
-                item = str(row.get('Item', '')).strip()
-                quantity = row.get('Quantity', '')
-
-                # 如果位号或料号为空，跳过
-                if not refs_str or not pn:
-                    continue
-
-                # 将'nan'、'NaN'等值视为空字符串
-                if isinstance(refs_str, str) and refs_str.lower() == 'nan':
-                    continue
-                if isinstance(pn, str) and pn.lower() == 'nan':
-                    continue
-
-                # 拆分位号，支持不同分隔符（包括中文分隔符），简化逻辑与V1.3版本保持一致
-                refs = [ref.strip() for ref in re.split(r'[,;，；\s]+', refs_str) if ref.strip()]
-
-                # 检查位号数量是否匹配Quantity列
+            if checks["has_quantity"]:
+                # 比较十进制值，不把 1.9 截成 1，也不将非有限值传给 int。
                 try:
-                    qty = int(float(quantity)) if quantity and not isinstance(quantity, bool) else 0
-                    if qty > 0 and len(refs) != qty:
-                        validation_results['quantity_mismatch'].append({
-                            'item': item,
-                            'pn': pn,
-                            'expected': qty,
-                            'actual': len(refs)
-                        })
-                except (ValueError, TypeError):
-                    # 数量无法转换为数字，跳过检查
-                    pass
+                    number = Decimal(qty) if "_" not in qty else Decimal("NaN")
+                except InvalidOperation:
+                    number = Decimal("NaN")
+                if not number.is_finite() or number <= 0 or (refs and number != number.to_integral_value()):
+                    checks["invalid_quantity"].append(rec)
+                    need = "正整数" if refs else "正数"
+                    issue("数量异常", [rec], pn, f"原数量 {qty or '空'}，请核实，预期为{need}")
+                elif refs and number != len(set(refs)):
+                    count = len(set(refs))
+                    expected = int(number) if number.adjusted() < 16 else qty
+                    checks["quantity_mismatch"].append(dict(rec, expected=expected, actual=count))
+                    issue("位号数量不匹配", [rec], pn, f"BOM中数量 {qty}，唯一位号数 {count}")
 
-                # 将所有位号添加到位号到物料的映射
-                for ref in refs:
-                    processed_refs.add(ref)  # 添加到处理过的位号集合
-                    if ref not in ref_to_pns_map:
-                        ref_to_pns_map[ref] = []
-                    if pn not in ref_to_pns_map[ref]:
-                        ref_to_pns_map[ref].append(pn)
+        def valid_group(records):
+            # 不能用 PN 回查最后一个 Item。同一行内重复、相同子项或混入普通行都不豁免。
+            if len(records) < 2 or not all("base" in rec for rec in records):
+                return False
+            return (len({rec["base"] for rec in records}) == 1 and
+                    len({rec["sub"] for rec in records}) == len(records) and
+                    len({rec["pn"] for rec in records}) == len(records))
 
-                # 检查同一物料内的位号重复
-                ref_count = {}
-                for ref in refs:
-                    if ref in ref_count:
-                        ref_count[ref] += 1
-                    else:
-                        ref_count[ref] = 1
+        checks["all_dnp"] = bool(checks["dnp_rows"]) and len(checks["dnp_rows"]) == len(bom_data)
+        checks["alternative_parts"] = {
+            base: [rec["item"] for rec in records]
+            for base, records in base_groups.items() if valid_group(records)
+        }
+        self.pn_to_item_map = {pn: records[0]["item"] for pn, records in by_pn.items()}
+        for pn, records in by_pn.items():
+            if len(records) > 1:
+                checks["duplicate_pns"].append(pn)
+                issue("重复料号", records, pn, f"出现 {len(records)} 次")
+        for mfr, records in by_mfr.items():
+            if len(records) < 2:
+                continue
+            alt = valid_group(records)
+            pns = list(dict.fromkeys(rec["pn"] or "未填料号" for rec in records))
+            checks["duplicate_mfrpns"].append(mfr)
+            checks["duplicate_mfrpns_detailed"].append({
+                "mfrpn": mfr, "count": len(records), "related_pns": pns,
+                "related_items": [rec["item"] for rec in records],
+                "related_refs": sorted({ref for rec in records for ref in rec["refs"]}),
+                "is_alternative": alt,
+            })
+            issue("重复厂商料号", records, mfr, ("同组替代料 " if alt else "涉及料号 ") + "、".join(pns))
+        for ref, records in by_ref.items():
+            if len(records) < 2 or valid_group(records):
+                continue
+            pns = list(dict.fromkeys(rec["pn"] or "未填料号" for rec in records))
+            checks["duplicate_refs"].append({
+                "ref": ref, "pns": pns, "pn": pns[0], "count": len(records), "same_part": len(pns) == 1,
+                "items": [rec["item"] for rec in records], "rows": [rec["line"] for rec in records],
+            })
+            issue("重复位号", records, ref, f"出现 {len(records)} 次，涉及料号 {'、'.join(pns)}")
+        return checks, list(by_ref)
 
-                # 检查是否有重复位号
-                for ref, count in ref_count.items():
-                    if count > 1:
-                        validation_results['duplicate_refs'].append({
-                            'ref': ref,
-                            'pn': pn,
-                            'item': item,
-                            'count': count
-                        })
+    @staticmethod
+    def _validation_notice(checks):
+        if checks["all_dnp"]:
+            return "全部物料均不贴装，已跳过装配数量及应装位号核对。"
+        if not checks["has_quantity"]:
+            return "未识别数量列，未核对数量。"
+        if not checks["issues"]:
+            return "应装物料检查通过，未发现问题" if checks["dnp_rows"] else "BOM验证通过，未发现问题"
+        return ""
 
-            # 检查不同物料之间的位号重复（非替代料关系）
-            different_part_duplicates = []
-
-            # 遍历每个位号及其对应的物料列表
-            for ref, pns in ref_to_pns_map.items():
-                # 如果位号对应多个物料，需要检查它们是否是替代关系
-                if len(pns) > 1:
-                    # 标记是否为替代料关系
-                    is_alternative = False
-
-                    # 方法1: 基于Item格式判断替代料关系
-                    items = [pn_to_item_map.get(pn, '') for pn in pns if pn in pn_to_item_map]
-                    items_with_format = [item for item in items if '.' in item]
-
-                    if items_with_format:
-                        # 尝试提取基础编号
-                        try:
-                            base_items = set()
-                            for item in items_with_format:
-                                base_item = item.split('.')[0]
-                                base_items.add(base_item)
-
-                                                       # 如果所有有格式的Item都有相同的基础编号，认为是替代料组
-                            if len(base_items) == 1 and len(base_items) == len(items_with_format):
-                                is_alternative = True
-                        except Exception:
-                            pass  # 忽略任何解析错误
-
-                        # 方法2: 检查替代料组字典
-                        if not is_alternative:
-                            # 获取每个料号对应的基础组
-                            item_to_base_groups = {}
-                            for pn in pns:
-                                if pn in pn_to_item_map:
-                                    item = pn_to_item_map[pn]
-                                    # 检查该Item是否属于某个替代料组
-                                    for base_item, alt_items in alternative_groups.items():
-                                        if item in alt_items:
-                                            if pn not in item_to_base_groups:
-                                                item_to_base_groups[pn] = set()
-                                            item_to_base_groups[pn].add(base_item)
-
-                            # 检查所有料号是否属于同一个替代料组
-                            if item_to_base_groups:
-                                # 收集所有基础组
-                                all_base_groups = set()
-                                for groups in item_to_base_groups.values():
-                                    all_base_groups.update(groups)
-
-                                # 检查是否有共同的基础组 且 所有料号都属于替代料组
-                                if len(all_base_groups) == 1 and len(item_to_base_groups) == len(pns):
-                                    is_alternative = True
-
-                    # 如果不是替代料关系，则报告为重复位号
-                    if not is_alternative:
-                        different_part_duplicates.append({
-                            'ref': ref,
-                            'pns': pns,
-                            'items': [pn_to_item_map.get(pn, '') for pn in pns],
-                            'count': len(pns),
-                            'same_part': False  # 标记为不同物料间的重复
-                        })
-
-            # 添加到验证结果中
-            validation_results['duplicate_refs'].extend(different_part_duplicates)
-
-        return validation_results, list(processed_refs)
+    @classmethod
+    def _validation_text(cls, checks):
+        lines = []
+        notice = cls._validation_notice(checks)
+        if notice:
+            lines.append(notice)
+        if checks["dnp_rows"]:
+            lines.append(f"不贴装物料（{len(checks['dnp_rows'])} 行，不计入应装数量及 PDF 核对）")
+            for rec in checks["dnp_rows"]:
+                item = f"，Item {rec['item']}" if rec["item"] else ""
+                lines.append(f"  第 {rec['line']} 行{item}  料号 {rec['pn'] or '空'}  "
+                             f"位号 {','.join(rec['refs']) or '空'}  原数量 {rec['quantity'] or '空'}")
+        for title, issues in checks["issues"].items():
+            lines.append(f"{title}（{len(issues)} 项）")
+            for rows, items, target, detail in issues:
+                item = f"，Item {items}" if items else ""
+                lines.append(f"  第 {rows} 行{item}  {target}  {detail}")
+        return "\n".join(lines) + "\n"
 
     def _display_validation_results(self, validation_results):
-        """显示BOM验证结果"""
-        self.message_queue.put(("text", "=== BOM验证结果 ===\n", False))
-
-        # 显示重复料号警告
-        if validation_results['duplicate_pns']:
-            self.message_queue.put(("text", f"警告: 发现 {len(validation_results['duplicate_pns'])} 个重复的料号\n", False))
-            self.message_queue.put(("text", "重复的料号包括:\n", False))
-            for i, pn in enumerate(validation_results['duplicate_pns']):
-                if i < 5:  # 最多显示5个
-                    self.message_queue.put(("text", f"   - {pn}\n", False))
-            if len(validation_results['duplicate_pns']) > 5:
-                self.message_queue.put(("text", f"   - ... 等 {len(validation_results['duplicate_pns'])-5} 个\n", False))
-
-        # 显示重复厂商料号警告 - 增强版本
-        if 'duplicate_mfrpns' in validation_results and validation_results['duplicate_mfrpns']:
-            self.message_queue.put(("text", f"警告: 发现 {len(validation_results['duplicate_mfrpns'])} 个重复的厂商料号\n", False))
-
-            # 如果有详细信息，显示详细分析
-            if 'duplicate_mfrpns_detailed' in validation_results:
-                detailed_info = validation_results['duplicate_mfrpns_detailed']
-
-                # 分类显示：替代料组 vs 真正的重复
-                alternative_duplicates = [info for info in detailed_info if info.get('is_alternative', False)]
-                real_duplicates = [info for info in detailed_info if not info.get('is_alternative', False)]
-
-                if alternative_duplicates:
-                    self.message_queue.put(("text", f"  • 替代料组中的厂商料号重复 ({len(alternative_duplicates)}个):\n", False))
-                    for info in alternative_duplicates[:3]:  # 最多显示3个
-                        mfrpn = info['mfrpn']
-                        related_items = info['related_items']
-                        self.message_queue.put(("text", f"    - {mfrpn} (替代料组: {', '.join(related_items)})\n", False))
-                    if len(alternative_duplicates) > 3:
-                        self.message_queue.put(("text", f"    - ... 等 {len(alternative_duplicates)-3} 个\n", False))
-
-                if real_duplicates:
-                    self.message_queue.put(("text", f"  • 非替代料的厂商料号重复 ({len(real_duplicates)}个):\n", False))
-                    for info in real_duplicates:  # 显示所有真正的重复
-                        mfrpn = info['mfrpn']
-                        related_pns = info['related_pns']
-                        count = info['count']
-                        self.message_queue.put(("text", f"    - {mfrpn} (出现{count}次，涉及料号: {', '.join(related_pns)})\n", False))
-            else:
-                # 如果没有详细信息，使用原来的简单显示方式
-                self.message_queue.put(("text", "重复的厂商料号包括:\n", False))
-                for i, mfrpn in enumerate(validation_results['duplicate_mfrpns']):
-                    if i < 5:  # 最多显示5个
-                        self.message_queue.put(("text", f"   - {mfrpn}\n", False))
-                if len(validation_results['duplicate_mfrpns']) > 5:
-                    self.message_queue.put(("text", f"   - ... 等 {len(validation_results['duplicate_mfrpns'])-5} 个\n", False))
-
-        # 注释掉替代料关系的显示
-        # # 显示替代料关系
-        # if validation_results.get('alternative_parts') and isinstance(validation_results['alternative_parts'], dict):
-        #     alt_parts = validation_results['alternative_parts']
-        #     self.message_queue.put(("text", f"信息: 识别到 {len(alt_parts)} 组替代料关系\n", False))
-        #
-        #     # 只显示前3组替代料
-        #     count = 0
-        #     for base_item, items in alt_parts.items():
-        #         if count < 3:
-        #             # 收集对应的料号信息
-        #             pns_list = []
-        #             for item in items:
-        #                 if item in self.item_to_pns_map:
-        #                     pns_list.extend(self.item_to_pns_map[item])
-        #
-        #             self.message_queue.put(("text", f"  • 物料项 {base_item} 的替代料: {', '.join(items)}\n", False))
-        #             if pns_list:
-        #                 self.message_queue.put(("text", f"    对应料号: {', '.join(pns_list)}\n", False))
-        #         count += 1
-        #
-        #     if len(alt_parts) > 3:
-        #         self.message_queue.put(("text", f"    ... 等 {len(alt_parts)-3} 组\n", False))
-
-        # 显示重复位号警告
-        if validation_results['duplicate_refs']:
-            # 分类重复位号
-            same_part_dups = []  # 同一料号内重复
-            diff_part_dups = []  # 不同料号间重复
-
-            for ref_info in validation_results['duplicate_refs']:
-                # 检查是否存在pns字段且包含多个料号
-                if 'pns' in ref_info and isinstance(ref_info['pns'], list) and len(ref_info['pns']) > 1:
-                    diff_part_dups.append(ref_info)
-                # 兼容旧格式
-                elif 'pn' in ref_info:
-                    same_part_dups.append(ref_info)
-
-            # 显示同一物料内重复的位号
-            if same_part_dups:
-                self.message_queue.put(("text", f"  • 同一物料内重复的位号 ({len(same_part_dups)}个):\n", False))
-                for ref_info in same_part_dups[:3]:  # 最多显示3个
-                    ref = ref_info['ref']
-                    # 检查字段存在性，兼容不同格式
-                    if 'pn' in ref_info:
-                        pn = ref_info['pn']
-                    elif 'pns' in ref_info and ref_info['pns']:
-                        pn = ref_info['pns'][0]
-                    else:
-                        pn = "未知物料"
-                    self.message_queue.put(("text", f"    - {ref} 在物料 {pn} 中重复出现\n", False))
-                if len(same_part_dups) > 3:
-                    self.message_queue.put(("text", f"    - ... 等 {len(same_part_dups)-3} 个\n", False))
-
-            # 显示不同物料间重复的位号
-            if diff_part_dups:
-                self.message_queue.put(("text", f"  • 不同物料间重复的位号 ({len(diff_part_dups)}个):\n", False))
-                for ref_info in diff_part_dups:  # 显示所有重复位号
-                    ref = ref_info['ref']
-                    pns = ref_info['pns']
-                    # 更清晰地显示位号重复问题
-                    if len(pns) > 2:
-                        self.message_queue.put(("text", f"    - 位号 '{ref}' 在 {len(pns)} 个不同物料内重复出现:\n", False))
-                        # 显示每个物料
-                        for i, pn in enumerate(pns, 1):
-                            self.message_queue.put(("text", f"      {i}. PN: {pn}\n", False))
-                    else:
-                        # 两个物料的情况
-                        self.message_queue.put(("text", f"    - 位号 '{ref}' 在不同物料间重复: {pns[0]} 和 {pns[1]}\n", False))
-
-        # 显示位号数量不匹配警告 - 改进此部分的显示格式
-        if validation_results['quantity_mismatch']:
-            self.message_queue.put(("text", f"警告: 发现 {len(validation_results['quantity_mismatch'])} 处位号数量不匹配\n", False))
-
-            # 添加显示详细的数量不匹配信息，改进格式
-            self.message_queue.put(("text", "位号数量不匹配详情:\n", False))
-            for mismatch in validation_results['quantity_mismatch']:  # 显示所有不匹配项
-                item_text = f"物料项: {mismatch['item']}" if 'item' in mismatch and mismatch['item'] else ""
-                self.message_queue.put(("text", f"   - 料号: {mismatch['pn']} {item_text}\n", False))
-                self.message_queue.put(("text", f"     BOM中数量: {mismatch['expected']}, 实际位号数: {mismatch['actual']}\n", False))
-
-        # 如果没有问题，显示验证通过
-        if not (validation_results['duplicate_pns'] or validation_results.get('duplicate_mfrpns') or
-                validation_results['duplicate_refs'] or validation_results['quantity_mismatch']):
-            self.message_queue.put(("text", "BOM验证通过，未发现问题\n", False))
-
-        self.message_queue.put(("text", "===================\n", False))
+        self.message_queue.put(("text", self._validation_text(validation_results), False))
 
     def _run_in_thread(self):
         """优化的后台处理线程，支持BOM数据验证和替代料处理"""
@@ -3416,18 +2443,14 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             bom_end_time = time.time()
             stats['bom_time'] = bom_end_time - bom_start_time
 
-            # 如果解析失败或没有提取到有效位号，显示错误并停止处理
-            if not parse_success or not hasattr(self, 'ref_list') or not self.ref_list:
-                self.message_queue.put(("warning", "未能从BOM中提取有效位号，请检查BOM格式和表头设置。"))
-                self.processing = False
+            if not parse_success:
                 return
-
             # 使用self.ref_list代替之前的ref_designators
             ref_designators = self.ref_list
 
             # 检查是否存在PDF文件
-            if not self.pdf_path:
-                # 仅BOM检查模式
+            if not self.pdf_path or not ref_designators:
+                # 无位号时仍可查看、导出完整的异常和辅料明细。
                 self.message_queue.put(("text", "【仅BOM检查模式】\n", False))
                 self.message_queue.put(("text", f"从BOM中提取了 {len(ref_designators)} 个唯一位号\n", False))
 
@@ -3442,7 +2465,8 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
                     'not_found_refs': [],
                     'bom_time': stats['bom_time'],
                     'total_time': stats['total_time'],
-                    'mode': 'bom_only'
+                    'mode': 'bom_only',
+                    'pdf_skipped': bool(self.pdf_path and not ref_designators)
                 }
 
                 # 输出统计信息
@@ -3460,6 +2484,9 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             # 使用单独进程处理PDF
             try:
                 result = self.process_pdf(ref_designators)
+                if result.get("error"):
+                    self.message_queue.put(("show_error", result["error"]))
+                    return
                 # 计时：PDF处理结束
                 pdf_end_time = time.time()
                 stats['pdf_time'] = pdf_end_time - pdf_start_time
@@ -3584,184 +2611,36 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         self._update_result_text(stats_header, False, 'subheader')
 
         # 根据模式显示不同的基本统计信息
+        checks = self.validation_results
+        ref_title = "应装位号总数" if checks["dnp_rows"] else "BOM中位号总数"
         if is_bom_only_mode:
             basic_stats = (
-                f"• BOM中位号总数: {results['total_refs']}\n\n"
+                f"• {ref_title}: {results['total_refs']}\n\n"
             )
         else:
             found_percent = int((results['found'] / results['total']) * 100) if results['total'] > 0 else 0
 
             basic_stats = (
-                f"• BOM中位号总数: {results['total']}\n"
+                f"• {ref_title}: {results['total']}\n"
                 f"• 在PDF中找到: {results['found']} ({found_percent}%)\n"
-                f"• 在PDF中未找到: {len(results['not_found'])}\n\n"
+                + (f"• 待核实位号: {len(results['pending'])}\n\n" if results.get("failed_pages")
+                   else f"• 在PDF中未找到: {len(results['not_found'])}\n\n")
             )
 
         self._update_result_text(basic_stats, False, 'info')
 
-        # ===== 3. BOM验证结果部分 =====
-        if hasattr(self, 'validation_results'):
-            validation_header = f"【BOM验证结果】\n{'-'*30}\n"
-            self._update_result_text(validation_header, False, 'subheader')
-
-            has_validation_issues = False
-
-            # 替代料关系信息
-            if self.validation_results.get('alternative_parts'):
-                has_validation_issues = True
-                # 不显示替代料关系信息，但仍保留计数逻辑
-                # self._update_result_text(f"✓ 识别到 {len(self.validation_results['alternative_parts'])} 组替代料关系\n", False, 'success')
-                # 显示部分替代料组详情
-                # count = 0
-                # for base_item, items in self.validation_results['alternative_parts'].items():
-                #     if count < 3:  # 只显示前3组
-                #         self._update_result_text(f"   - 组 {base_item}: {', '.join(items)}\n", False, 'info')
-                #     count += 1
-                # if count > 3:
-                #     self._update_result_text(f"   - ... 更多替代料组 ...\n", False, 'info')
-
-            # 检查是否有BOM验证问题
-            validation_issues = []
-
-            # 重复料号警告
-            if self.validation_results.get('duplicate_pns'):
-                has_validation_issues = True
-                self._update_result_text(f"\n⚠️ 警告: 发现 {len(self.validation_results['duplicate_pns'])} 个重复料号\n", False, 'warning')
-                # 显示重复料号
-                if len(self.validation_results['duplicate_pns']) > 0:
-                    pns_to_show = self.validation_results['duplicate_pns'][:5]  # 只显示前5个
-                    self._update_result_text(f"   - {', '.join(pns_to_show)}" +
-                                          (f" ... 等" if len(self.validation_results['duplicate_pns']) > 5 else "") +
-                                          "\n", False, 'info')
-
-            # 重复厂商料号警告 - 增强版本
-            if self.validation_results.get('duplicate_mfrpns'):
-                has_validation_issues = True
-                self._update_result_text(f"\n⚠️ 警告: 发现 {len(self.validation_results['duplicate_mfrpns'])} 个重复厂商料号\n", False, 'warning')
-
-                # 如果有详细信息，显示详细分析
-                if self.validation_results.get('duplicate_mfrpns_detailed'):
-                    detailed_info = self.validation_results['duplicate_mfrpns_detailed']
-
-                    # 分类显示：替代料组 vs 真正的重复
-                    alternative_duplicates = [info for info in detailed_info if info.get('is_alternative', False)]
-                    real_duplicates = [info for info in detailed_info if not info.get('is_alternative', False)]
-
-                    if alternative_duplicates:
-                        self._update_result_text(f"  • 替代料组中的厂商料号重复 ({len(alternative_duplicates)}个):\n", False, 'emphasis')
-                        for info in alternative_duplicates[:3]:  # 最多显示3个
-                            mfrpn = info['mfrpn']
-                            related_items = info['related_items']
-                            self._update_result_text(f"    - {mfrpn} (替代料组: {', '.join(related_items)})\n", False, 'info')
-                        if len(alternative_duplicates) > 3:
-                            self._update_result_text(f"    - ... 等 {len(alternative_duplicates)-3} 个\n", False, 'info')
-
-                    if real_duplicates:
-                        self._update_result_text(f"  • 非替代料的厂商料号重复 ({len(real_duplicates)}个):\n", False, 'emphasis')
-                        for info in real_duplicates:  # 显示所有真正的重复
-                            mfrpn = info['mfrpn']
-                            related_pns = info['related_pns']
-                            count = info['count']
-                            self._update_result_text(f"    - {mfrpn} (出现{count}次，涉及料号: {', '.join(related_pns)})\n", False, 'info')
-                else:
-                    # 如果没有详细信息，使用原来的简单显示方式
-                    if len(self.validation_results['duplicate_mfrpns']) > 0:
-                        mfrpns_to_show = self.validation_results['duplicate_mfrpns'][:5]  # 只显示前5个
-                        self._update_result_text(f"   - {', '.join(mfrpns_to_show)}" +
-                                               (f" ... 等" if len(self.validation_results['duplicate_mfrpns']) > 5 else "") +
-                                               "\n", False, 'info')
-
-            # 重复位号警告 - 显示所有重复位号
-            if self.validation_results.get('duplicate_refs'):
-                has_validation_issues = True
-                self._update_result_text(f"\n⚠️ 警告: 发现 {len(self.validation_results['duplicate_refs'])} 个重复位号\n", False, 'warning')
-
-                # 分类重复位号
-                same_part_dups = []
-                diff_part_dups = []
-
-                for ref_info in self.validation_results['duplicate_refs']:
-                    # 检查是否有same_part键，并使用它来判断类型
-                    if 'same_part' in ref_info:
-                        if ref_info['same_part']:
-                            same_part_dups.append(ref_info)
-                        else:
-                            diff_part_dups.append(ref_info)
-                    # 检查是否为包含多个物料的情况，即包含pns键且存在多个物料
-                    elif 'pns' in ref_info and isinstance(ref_info['pns'], list) and len(ref_info['pns']) > 1:
-                        diff_part_dups.append(ref_info)
-                    # 兼容旧格式，只有pn键的情况归为同一物料内的重复
-                    elif 'pn' in ref_info:
-                        same_part_dups.append(ref_info)
-                    # 如果无法判断类型，默认归为同一物料内的重复
-                    else:
-                        same_part_dups.append(ref_info)
-
-                # 显示同一物料内重复的位号
-                if same_part_dups:
-                    self._update_result_text(f"  • 同一物料内重复的位号 ({len(same_part_dups)}个):\n", False, 'emphasis')
-                    for ref_info in same_part_dups[:3]:  # 最多显示3个
-                        ref = ref_info['ref']
-                        # 检查字段存在性，兼容不同格式
-                        if 'pn' in ref_info:
-                            pn = ref_info['pn']
-                        elif 'pns' in ref_info and ref_info['pns']:
-                            pn = ref_info['pns'][0]
-                        else:
-                            pn = "未知物料"
-                        self._update_result_text(f"    - {ref} 在物料 {pn} 中重复出现\n", False, 'info')
-                    if len(same_part_dups) > 3:
-                        self._update_result_text(f"    - ... 等 {len(same_part_dups)-3} 个\n", False, 'info')
-
-                # 显示不同物料间重复的位号
-                if diff_part_dups:
-                    self._update_result_text(f"  • 不同物料间重复的位号 ({len(diff_part_dups)}个):\n", False, 'emphasis')
-                    for ref_info in diff_part_dups:  # 显示所有重复位号
-                        ref = ref_info['ref']
-                        # 检查是否有'pns'键，如果没有则尝试使用其他键或创建一个默认值
-                        if 'pns' in ref_info:
-                            pns = ref_info['pns']
-                        else:
-                            # 如果没有pns键，可能是老格式，尝试构建一个pns列表
-                            pns = []
-                            if 'pn' in ref_info:
-                                pns.append(ref_info['pn'])
-                            # 确保pns至少有两个元素（因为是不同物料间的重复）
-                            if len(pns) < 2:
-                                pns.append("其他物料")
-
-                        # 更清晰地显示位号重复问题，使用普通字体显示位号本身
-                        if len(pns) > 2:
-                            self._update_result_text(f"    - {ref}在 {len(pns)} 个物料中重复出现:\n", False, 'info')
-                            # 显示每个物料
-                            for i, pn in enumerate(pns, 1):
-                                item = self.pn_to_item_map.get(pn, "") if hasattr(self, 'pn_to_item_map') else ""
-                                if item:
-                                    self._update_result_text(f"      {i}. {pn} (Item: {item})\n", False, 'info')
-                                else:
-                                    self._update_result_text(f"      {i}. {pn}\n", False, 'info')
-                        else:
-                            # 两个物料的情况
-                            item1 = self.pn_to_item_map.get(pns[0], "") if hasattr(self, 'pn_to_item_map') else ""
-                            item2 = self.pn_to_item_map.get(pns[1], "") if hasattr(self, 'pn_to_item_map') else ""
-                            if item1 and item2:
-                                self._update_result_text(f"    - {ref}在物料 {pns[0]} 和 {pns[1]} 中重复出现\n", False, 'info')
-                            else:
-                                self._update_result_text(f"    - {ref}在物料 {pns[0]} 和 {pns[1]} 中重复出现\n", False, 'info')
-
-            # 位号数量不匹配警告
-            if self.validation_results.get('quantity_mismatch'):
-                has_validation_issues = True
-                self._update_result_text(f"\n⚠️ 警告: 发现 {len(self.validation_results['quantity_mismatch'])} 处位号数量不匹配\n", False, 'warning')
-                # 改进数量不匹配信息显示，使物料值和料号更加清晰
-                for mismatch in self.validation_results['quantity_mismatch']:  # 显示所有不匹配项
-                    self._update_result_text(f"   - Item: {mismatch['item']}，料号: {mismatch['pn']}，BOM中数量: {mismatch['expected']}，实际位号数: {mismatch['actual']}\n", False, 'info')
-
-            # 如果没有任何问题
-            if not has_validation_issues:
-                self._update_result_text("✓ BOM验证通过，未发现问题\n", False, 'success')
-
-            self._update_result_text("\n", False, 'info')
+        has_validation_issues = bool(checks["issues"]) or not checks["has_quantity"] or checks["all_dnp"]
+        location = getattr(self, "bom_location", "")
+        self._update_result_text(f"【BOM验证结果】 {location}\n{'-'*30}\n", False, 'subheader')
+        self._update_result_text(self._validation_text(checks), False,
+                                 'warning' if has_validation_issues else 'success')
+        if results.get("pdf_skipped"):
+            self._update_result_text("没有应装位号，已跳过 PDF 核对。\n", False, "warning")
+        if results.get("failed_pages"):
+            pages = "、".join(str(p) for p in results["failed_pages"])
+            pending = "、".join(results["pending"]) or "无"
+            self._update_result_text(f"PDF 核对不完整，第 {pages} 页处理失败。\n待核实位号  {pending}\n",
+                                     False, "warning")
 
         # ===== 4. 未找到的位号部分 =====
         if not is_bom_only_mode and results['not_found']:
@@ -3771,22 +2650,13 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             # 每行最多显示8个位号，提高可读性
             not_found_refs = results['not_found']
             MAX_REFS_PER_LINE = 8
-            MAX_DISPLAY_REFS = 100  # 最多显示前100个
-
-            if len(not_found_refs) > MAX_DISPLAY_REFS:
-                display_refs = not_found_refs[:MAX_DISPLAY_REFS]
-                self._update_result_text(f"显示前 {MAX_DISPLAY_REFS} 个未找到的位号 (共 {len(not_found_refs)} 个):\n", False, 'info')
-            else:
-                display_refs = not_found_refs
-                self._update_result_text(f"未找到的位号 (共 {len(not_found_refs)} 个):\n", False, 'info')
+            display_refs = not_found_refs
+            self._update_result_text(f"未找到的位号 (共 {len(not_found_refs)} 个)\n", False, 'info')
 
             # 分组显示位号
             for i in range(0, len(display_refs), MAX_REFS_PER_LINE):
                 chunk = display_refs[i:i+MAX_REFS_PER_LINE]
                 self._update_result_text(", ".join(chunk) + "\n", False, 'info')
-
-            if len(not_found_refs) > MAX_DISPLAY_REFS:
-                self._update_result_text(f"... 还有 {len(not_found_refs) - MAX_DISPLAY_REFS} 个位号未显示 ...\n", False, 'info')
 
             # 如果未匹配的位号很多，添加提示
             if len(not_found_refs) > 50:
@@ -3821,7 +2691,13 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         self._update_result_text(time_stats, False, 'info')
 
         # 更新状态栏
-        if not is_bom_only_mode and results.get('found') == results.get('total'):
+        if checks["all_dnp"]:
+            self._update_status("全部物料均不贴装，已跳过应装核对", self.warning_color)
+        elif results.get("failed_pages") or results.get("pdf_skipped"):
+            self._update_status("PDF 核对不完整，请复核报告", self.warning_color)
+        elif has_validation_issues:
+            self._update_status("BOM 检查有待复核项，请查看报告", self.warning_color)
+        elif not is_bom_only_mode and results.get('found') == results.get('total'):
             self._update_status("检查完成！所有位号已找到", self.success_color)
         elif is_bom_only_mode:
             self._update_status("BOM检查完成！", self.success_color)
@@ -3878,433 +2754,122 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         else:
             self._update_status("找不到输出文件夹", "red")
 
+    def _excel_rows(self):
+        """与文本报告共用检查明细，数值、位号和源行均可追溯。"""
+        result = self.current_results
+        yield "标题", "BOM检查结果报告"
+        yield "分类标题", "基本信息"
+        yield "列标题", "检查项目", "数值"
+        checks = self.validation_results
+        ref_title = "应装位号总数" if checks["dnp_rows"] else "BOM中位号总数"
+        yield "数据", ref_title, result.get("total_refs", result.get("total", 0))
+        if result.get("mode") != "bom_only":
+            yield "数据", "在PDF中找到", result["found"]
+            if result.get("failed_pages"):
+                yield "数据", "待核实位号", len(result["pending"])
+            else:
+                yield "数据", "在PDF中未找到", len(result["not_found"])
+        if getattr(self, "bom_location", ""):
+            yield "分类标题", self.bom_location
+        notice = self._validation_notice(checks)
+        if notice:
+            yield "分类标题", notice
+        if checks["dnp_rows"]:
+            yield "分类标题", f"不贴装物料（{len(checks['dnp_rows'])} 行，不计入应装数量及 PDF 核对）"
+            yield "列标题", "原始行号 / Item", "料号", "位号", "原数量"
+            for rec in checks["dnp_rows"]:
+                item = f" / {rec['item']}" if rec["item"] else ""
+                yield ("数据", f"第 {rec['line']} 行{item}", rec["pn"] or "空",
+                       ",".join(rec["refs"]) or "空", rec["quantity"] or "空")
+        for title, issues in checks["issues"].items():
+            yield "分类标题", title
+            yield "列标题", "原始行号", "Item", "料号或位号", "检查说明"
+            for record in issues:
+                yield "数据", *record
+        if result.get("pdf_skipped"):
+            yield "分类标题", "没有应装位号，已跳过 PDF 核对。"
+        if result.get("failed_pages"):
+            yield "分类标题", "PDF 核对不完整"
+            for page in result["failed_pages"]:
+                yield "数据", "处理失败", f"第 {page} 页"
+            for ref in result["pending"]:
+                yield "数据", "待核实位号", ref
+        if result.get("not_found"):
+            yield "分类标题", "未找到的位号"
+            for ref in result["not_found"]:
+                yield "数据", ref
+
+    def _write_excel(self, target):
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "BOM检查结果"
+        for col, width in zip("ABCDE", (12, 25, 25, 28, 55)):
+            sheet.column_dimensions[col].width = width
+        colors = {"标题": "4472C4", "分类标题": "8EA9DB", "列标题": "D9E1F2"}
+        side = Side(style="thin", color="CFD8E3")
+        border = Border(left=side, right=side, top=side, bottom=side)
+        for r, values in enumerate(self._excel_rows(), 1):
+            kind = values[0]
+            font = Font(name="Microsoft YaHei", size=12 if kind == "标题" else 10,
+                        bold=kind in colors, color="FFFFFF" if kind == "标题" else "172033")
+            for c, value in enumerate(values, 1):
+                if isinstance(value, str) and len(value) > 32767:
+                    raise ValueError(f"报告第 {r} 行超出 Excel 单元格长度限制，请保存为 TXT。")
+                cell = sheet.cell(r, c, value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
+                cell.font = font
+                if kind in colors:
+                    cell.fill = PatternFill("solid", fgColor=colors[kind])
+                cell.border = border
+                cell.alignment = Alignment(horizontal="left" if kind == "数据" else "center",
+                                           vertical="center", wrap_text=True)
+            if kind in ("标题", "分类标题"):
+                sheet.merge_cells(start_row=r, end_row=r, start_column=2, end_column=5)
+        book.save(target)
+        # 不将截断或无法回读的文件替换到目标位置。
+        saved = load_workbook(target, read_only=True)
+        try:
+            for expected, actual in zip(self._excel_rows(), saved.active.values, strict=True):
+                if tuple(v if v != "" else None for v in expected) != actual[:len(expected)]:
+                    raise ValueError("Excel 检查报告回读不一致，请保存为 TXT。")
+        finally:
+            saved.close()
+
     def save_results(self):
-        """保存BOM检查结果为txt或Excel文件"""
-        if not hasattr(self, 'current_results') or not self.current_results:
+        if not getattr(self, "current_results", None):
             messagebox.showinfo("无可保存的结果", "当前没有可保存的检查结果。")
             return
-
-        # 使用复选框选择的格式
-        save_as_excel = self.save_as_excel_var.get()
-
-        # 生成默认文件名
-        default_filename = self._generate_default_filename(save_as_excel)
-
-        # 选择保存路径
-        if not save_as_excel:  # 文本文件
-            file_path = filedialog.asksaveasfilename(defaultextension=".txt",
-                                                  filetypes=[("Text files", "*.txt")],
-                                                  title="保存检查结果为文本文件",
-                                                  initialfile=default_filename)
-            if not file_path:
-                return  # 用户取消
-
+        excel = self.save_as_excel_var.get()
+        ext = ".xlsx" if excel else ".txt"
+        label = "Excel" if excel else "文本"
+        path = filedialog.asksaveasfilename(defaultextension=ext, filetypes=[(label, "*" + ext)],
+                                            title=f"保存检查结果为{label}文件",
+                                            initialfile=self._generate_default_filename(excel))
+        if not path:
+            return
+        target = Path(path)
+        try:
+            for field in ("bom_path", "pdf_path", "output_pdf_path"):
+                src = getattr(self, field, None)
+                if src and target.resolve() == Path(src).resolve():
+                    raise ValueError("报告不能覆盖原始 BOM 或原理图，请更换文件名。")
+            with tempfile.NamedTemporaryFile(dir=target.parent, suffix=ext, delete=False) as temp:
+                tmp = Path(temp.name)
             try:
-                # 获取文本内容
-                text_content = self.result_text.get(1.0, tk.END)
-
-                # 保存为文本文件
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(text_content)
-
-                self._update_status(f"结果已保存为文本文件: {os.path.basename(file_path)}", self.success_color)
-
-                # 询问是否打开文件
-                if messagebox.askyesno("保存成功", f"结果已保存为文本文件: {os.path.basename(file_path)}\n\n是否打开文件？"):
-                    self._open_file(file_path)
-            except Exception as e:
-                messagebox.showerror("保存错误", f"保存文本文件时出错: {str(e)}")
-
-        else:  # Excel文件
-            file_path = filedialog.asksaveasfilename(defaultextension=".xlsx",
-                                                  filetypes=[("Excel files", "*.xlsx")],
-                                                  title="保存检查结果为Excel文件",
-                                                  initialfile=default_filename)
-            if not file_path:
-                return  # 用户取消
-
-            try:
-                # 创建Excel文件
-                workbook = pd.ExcelWriter(file_path, engine='openpyxl')
-
-                # 准备数据
-                results = self.current_results
-                is_bom_only_mode = results.get('mode') == 'bom_only'
-
-                # 创建单个工作表的数据列表
-                all_data = []
-                row_index = 0
-
-                # 添加标题行
-                all_data.append({
-                    '类型': '标题',
-                    '项目1': 'BOM检查结果报告',
-                    '项目2': '',
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 添加空行
-                all_data.append({
-                    '类型': '',
-                    '项目1': '',
-                    '项目2': '',
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 添加基本信息标题
-                all_data.append({
-                    '类型': '分类标题',
-                    '项目1': '基本信息',
-                    '项目2': '',
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 添加基本信息列标题
-                all_data.append({
-                    '类型': '列标题',
-                    '项目1': '检查项目',
-                    '项目2': '数值',
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 添加BOM中位号总数
-                all_data.append({
-                    '类型': '数据',
-                    '项目1': 'BOM中位号总数',
-                    '项目2': results.get('total_refs', 0) if is_bom_only_mode else results.get('total', 0),
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 如果不是BOM只模式，添加PDF相关信息
-                if not is_bom_only_mode:
-                    all_data.append({
-                        '类型': '数据',
-                        '项目1': '在PDF中找到',
-                        '项目2': results.get('found', 0),
-                        '项目3': '',
-                        '项目4': ''
-                    })
-                    row_index += 1
-
-                    all_data.append({
-                        '类型': '数据',
-                        '项目1': '在PDF中未找到',
-                        '项目2': len(results.get('not_found', [])),
-                        '项目3': '',
-                        '项目4': ''
-                    })
-                    row_index += 1
-
-                # 添加空行
-                all_data.append({
-                    '类型': '',
-                    '项目1': '',
-                    '项目2': '',
-                    '项目3': '',
-                    '项目4': ''
-                })
-                row_index += 1
-
-                # 如果有BOM验证结果，添加验证结果
-                if hasattr(self, 'validation_results'):
-                    # 重复料号
-                    if self.validation_results.get('duplicate_pns'):
-                        all_data.append({
-                            '类型': '分类标题',
-                            '项目1': '重复料号',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        all_data.append({
-                            '类型': '列标题',
-                            '项目1': '重复料号',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        for pn in self.validation_results['duplicate_pns']:
-                            all_data.append({
-                                '类型': '数据',
-                                '项目1': pn,
-                                '项目2': '',
-                                '项目3': '',
-                                '项目4': ''
-                            })
-                            row_index += 1
-
-                        # 添加空行
-                        all_data.append({
-                            '类型': '',
-                            '项目1': '',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                    # 重复厂商料号
-                    if self.validation_results.get('duplicate_mfrpns'):
-                        all_data.append({
-                            '类型': '分类标题',
-                            '项目1': '重复厂商料号',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        all_data.append({
-                            '类型': '列标题',
-                            '项目1': '重复厂商料号',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        for mfrpn in self.validation_results['duplicate_mfrpns']:
-                            all_data.append({
-                                '类型': '数据',
-                                '项目1': mfrpn,
-                                '项目2': '',
-                                '项目3': '',
-                                '项目4': ''
-                            })
-                            row_index += 1
-
-                        # 添加空行
-                        all_data.append({
-                            '类型': '',
-                            '项目1': '',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                    # 重复位号
-                    if self.validation_results.get('duplicate_refs'):
-                        all_data.append({
-                            '类型': '分类标题',
-                            '项目1': '重复位号',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        all_data.append({
-                            '类型': '列标题',
-                            '项目1': '位号',
-                            '项目2': '料号',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        for ref_info in self.validation_results['duplicate_refs']:
-                            ref = ref_info['ref']
-                            if 'pns' in ref_info:
-                                pns = ', '.join(ref_info['pns'])
-                            elif 'pn' in ref_info:
-                                pns = ref_info['pn']
-                            else:
-                                pns = '未知'
-
-                            all_data.append({
-                                '类型': '数据',
-                                '项目1': ref,
-                                '项目2': pns,
-                                '项目3': '',
-                                '项目4': ''
-                            })
-                            row_index += 1
-
-                        # 添加空行
-                        all_data.append({
-                            '类型': '',
-                            '项目1': '',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                    # 位号数量不匹配
-                    if self.validation_results.get('quantity_mismatch'):
-                        all_data.append({
-                            '类型': '分类标题',
-                            '项目1': '位号数量不匹配',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                        all_data.append({
-                            '类型': '列标题',
-                            '项目1': '物料项',
-                            '项目2': '料号',
-                            '项目3': 'BOM中数量',
-                            '项目4': '实际位号数'
-                        })
-                        row_index += 1
-
-                        for mismatch in self.validation_results['quantity_mismatch']:
-                            all_data.append({
-                                '类型': '数据',
-                                '项目1': mismatch.get('item', ''),
-                                '项目2': mismatch.get('pn', ''),
-                                '项目3': mismatch.get('expected', 0),
-                                '项目4': mismatch.get('actual', 0)
-                            })
-                            row_index += 1
-
-                        # 添加空行
-                        all_data.append({
-                            '类型': '',
-                            '项目1': '',
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                # 如果有未找到的位号，添加未找到的位号
-                if not is_bom_only_mode and results.get('not_found'):
-                    all_data.append({
-                        '类型': '分类标题',
-                        '项目1': '未找到的位号',
-                        '项目2': '',
-                        '项目3': '',
-                        '项目4': ''
-                    })
-                    row_index += 1
-
-                    all_data.append({
-                        '类型': '列标题',
-                        '项目1': '未找到的位号',
-                        '项目2': '',
-                        '项目3': '',
-                        '项目4': ''
-                    })
-                    row_index += 1
-
-                    for ref in results['not_found']:
-                        all_data.append({
-                            '类型': '数据',
-                            '项目1': ref,
-                            '项目2': '',
-                            '项目3': '',
-                            '项目4': ''
-                        })
-                        row_index += 1
-
-                # 创建数据帧并保存到Excel
-                df = pd.DataFrame(all_data)
-                df.to_excel(workbook, sheet_name='BOM检查结果', index=False)
-
-                # 获取工作表并进行格式化
-                worksheet = workbook.book['BOM检查结果']
-
-                # 设置列宽
-                worksheet.column_dimensions['A'].width = 12  # 类型列
-                worksheet.column_dimensions['B'].width = 25  # 项目1列
-                worksheet.column_dimensions['C'].width = 25  # 项目2列
-                worksheet.column_dimensions['D'].width = 15  # 项目3列
-                worksheet.column_dimensions['E'].width = 15  # 项目4列
-
-                # 定义样式
-                title_font = Font(name='Microsoft YaHei', size=12, bold=True)  # 标题字体
-                category_font = Font(name='Microsoft YaHei', size=11, bold=True)  # 分类标题字体
-                header_font = Font(name='Microsoft YaHei', size=10, bold=True)  # 列标题字体
-                data_font = Font(name='Microsoft YaHei', size=10)  # 数据字体
-
-                # 对齐方式
-                center_alignment = Alignment(horizontal='center', vertical='center')
-                left_alignment = Alignment(horizontal='left', vertical='center')
-                right_alignment = Alignment(horizontal='right', vertical='center')
-
-                # 填充颜色
-                title_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')  # 标题背景色
-                category_fill = PatternFill(start_color='8EA9DB', end_color='8EA9DB', fill_type='solid')  # 分类标题背景色
-                header_fill = PatternFill(start_color='D9E1F2', end_color='D9E1F2', fill_type='solid')  # 列标题背景色
-
-                # 边框样式
-                thin_border = Border(
-                    left=Side(style='thin'),
-                    right=Side(style='thin'),
-                    top=Side(style='thin'),
-                    bottom=Side(style='thin')
-                )
-
-                # 应用样式
-                row_index = 1  # Excel中的行索引从1开始
-                for row in worksheet.iter_rows(min_row=1, max_row=worksheet.max_row):
-                    row_type = worksheet.cell(row=row_index, column=1).value
-
-                    # 合并标题和分类标题单元格
-                    if row_type in ['标题', '分类标题']:
-                        worksheet.merge_cells(f'B{row_index}:E{row_index}')
-
-                    # 应用样式到每个单元格
-                    for cell in row:
-                        # 设置边框
-                        cell.border = thin_border
-
-                        # 根据行类型设置样式
-                        if row_type == '标题':
-                            cell.font = title_font
-                            cell.fill = title_fill
-                            cell.alignment = center_alignment
-                        elif row_type == '分类标题':
-                            cell.font = category_font
-                            cell.fill = category_fill
-                            cell.alignment = center_alignment
-                        elif row_type == '列标题':
-                            cell.font = header_font
-                            cell.fill = header_fill
-                            cell.alignment = center_alignment
-                        elif row_type == '数据':
-                            cell.font = data_font
-                            # 数据行的第一列居左，数值列居右
-                            if cell.column == 2:  # 项目1列
-                                cell.alignment = left_alignment
-                            elif cell.column in [3, 4, 5]:  # 数值列
-                                cell.alignment = right_alignment
-                            else:
-                                cell.alignment = center_alignment
-                        else:  # 空行或其他
-                            cell.font = data_font
-                            cell.alignment = center_alignment
-
-                    row_index += 1
-
-                # 保存Excel文件
-                workbook.close()
-
-                self._update_status(f"结果已保存为Excel文件: {os.path.basename(file_path)}", self.success_color)
-
-                # 询问是否打开文件
-                if messagebox.askyesno("保存成功", f"结果已保存为Excel文件: {os.path.basename(file_path)}\n\n是否打开文件？"):
-                    self._open_file(file_path)
-            except Exception as e:
-                messagebox.showerror("保存错误", f"保存Excel文件时出错: {str(e)}")
+                if excel:
+                    self._write_excel(tmp)
+                else:
+                    tmp.write_text(self.result_text.get(1.0, tk.END), encoding="utf-8")
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        except Exception as exc:
+            messagebox.showerror("保存错误", f"保存{label}文件时出错：{exc}")
+            return
+        self._update_status(f"结果已保存为{label}文件：{target.name}", self.success_color)
+        if messagebox.askyesno("保存成功", f"已保存 {target.name}\n\n是否打开文件？"):
+            self._open_file(path)
 
     def _generate_default_filename(self, is_excel=False):
         """生成默认文件名
@@ -4361,7 +2926,9 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
 
     def _show_error(self, error, show_dialog=True):
         """显示错误信息，可选择是否弹出对话框"""
-        # 将英文错误信息转换为中文
+        if threading.current_thread() is not threading.main_thread():
+            self.master.after(0, lambda: self._show_error(error, show_dialog))
+            return
         chinese_error = self._translate_error_to_chinese(error)
 
         self._update_result_text("", True)  # 清空文本
@@ -4447,6 +3014,7 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         self.run_button.config(state='disabled')
         self.save_results_button.config(state='disabled')  # 禁用保存结果按钮
         self.output_pdf_path = None
+        self.current_results = None
         self._set_pdf_result_buttons_state(False)
         self.progress['value'] = 0
         self.progress_label.config(text="0%")
@@ -4463,6 +3031,7 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
 
         # 重置UI更新标志
         self.stop_ui_update = False
+        self.processing = True
 
         # 启动后台线程处理
         threading.Thread(target=self._run_in_thread, daemon=True).start()
@@ -4521,6 +3090,8 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
                     elif msg_type == "update_button":
                         _, config = message
                         self.master.after(0, lambda c=config: self.run_button.config(**c))
+                        self.message_queue.task_done()
+                        return
                 except Exception as e:
                     print(f"处理消息 {msg_type} 时出错: {str(e)}")
 
@@ -5116,135 +3687,6 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             color = self.text_color
         self.status_label.config(text=message, foreground=color)
 
-    def _detect_header_row(self, excel_path):
-        """
-        检测Excel文件中真正的表头行，跳过项目信息行
-        返回表头行的索引（从0开始计数）
-        """
-        try:
-            # 读取Excel文件的前15行进行分析
-            max_rows_to_check = 15
-            file_ext = os.path.splitext(excel_path)[1].lower()
-
-            try:
-                if file_ext == '.csv':
-                    # 对于CSV文件，尝试不同编码，强制使用字符串类型
-                    for encoding in ['utf-8', 'gbk', 'gb18030', 'latin1']:
-                        try:
-                            df_preview = pd.read_csv(excel_path, encoding=encoding, header=None, nrows=max_rows_to_check, dtype=str)
-                            break
-                        except:
-                            continue
-                else:
-                    # 对于Excel文件，试用不同的引擎，强制使用字符串类型
-                    try:
-                        df_preview = pd.read_excel(excel_path, engine='openpyxl', header=None, nrows=max_rows_to_check, dtype=str)
-                    except:
-                        try:
-                            df_preview = pd.read_excel(excel_path, engine='xlrd', header=None, nrows=max_rows_to_check, dtype=str)
-                        except:
-                            # 最后尝试默认引擎，强制使用字符串类型
-                            df_preview = pd.read_excel(excel_path, header=None, nrows=max_rows_to_check, dtype=str)
-            except Exception as e:
-                print(f"读取预览数据失败: {str(e)}")
-                return 0  # 出错时使用第一行作为表头
-
-            # 获取更全面的表头关键词
-            header_keywords = []
-
-            # 添加位号相关关键词
-            ref_keywords = ['reference', 'ref', 'refdes', 'designator', 'location', 'position', '位号', '元件位号']
-            header_keywords.extend(ref_keywords)
-
-            # 添加料号相关关键词
-            pn_keywords = ['pn', 'part number', 'partnumber', 'p/n', 'material', '料号', '型号']
-            header_keywords.extend(pn_keywords)
-
-            # 添加数量相关关键词
-            qty_keywords = ['quantity', 'qty', 'count', 'amount', '数量', '用量']
-            header_keywords.extend(qty_keywords)
-
-            # 添加更多通用表头关键词
-            general_keywords = ['item', 'description', 'value', 'footprint', 'package', 'manufacturer', 'vendor',
-                               '项目', '描述', '封装', '生产商', '供应商', '备注']
-            header_keywords.extend(general_keywords)
-
-            # 移除重复关键词并转换为小写
-            header_keywords = list(set([kw.lower() for kw in header_keywords]))
-
-            # 统计每行包含关键词的数量
-            row_scores = []
-            for row_idx in range(min(max_rows_to_check, len(df_preview))):
-                row = df_preview.iloc[row_idx]
-
-                # 计算该行非空单元格数量
-                non_empty_cells = row.notna().sum()
-
-                # 计算该行包含关键词的单元格数量
-                keyword_matches = 0
-                for cell in row:
-                    if pd.notna(cell):
-                        cell_str = str(cell).strip().lower()
-                        if any(keyword.lower() in cell_str for keyword in header_keywords):
-                            keyword_matches += 1
-                        # 精确匹配加分
-                        if cell_str in header_keywords:
-                            keyword_matches += 1
-
-                # 计算行得分：关键词匹配数 * 2 + 非空单元格比例
-                if non_empty_cells > 0:
-                    # 行的得分 = 关键词匹配数 * 2 + 非空单元格数量/总列数
-                    score = (keyword_matches * 2) + (non_empty_cells / len(row))
-                    row_scores.append((row_idx, score, keyword_matches, non_empty_cells))
-                else:
-                    row_scores.append((row_idx, 0, 0, 0))
-
-            # 按得分排序
-            row_scores.sort(key=lambda x: x[1], reverse=True)
-
-            # 打印调试信息
-            print(f"表头行得分排名（前3名）:")
-            for i, (row_idx, score, matches, cells) in enumerate(row_scores[:3]):
-                row_preview = ' | '.join([str(x) for x in df_preview.iloc[row_idx].values[:5]])
-                print(f"行 {row_idx+1}: 得分={score:.2f}, 关键词匹配={matches}, 非空单元格={cells}, 内容: {row_preview}...")
-
-            # 如果得分最高的行有明显高于其他行的得分，则认为是表头行
-            if row_scores and row_scores[0][1] > 0:
-                best_row, best_score, best_matches, best_non_empty = row_scores[0]
-
-                # 如果该行有较多非空单元格且匹配关键词
-                if best_non_empty >= 3 and best_matches > 0:
-                    print(f"选择第 {best_row+1} 行作为表头行: 得分={best_score:.2f}")
-                    return best_row
-
-                # 如果关键词匹配数超过3个，也认为是表头行
-                if best_matches >= 3:
-                    print(f"选择第 {best_row+1} 行作为表头行（基于关键词匹配）: 匹配数={best_matches}")
-                    return best_row
-
-                # 如果非空单元格数量大于5且有关键词匹配，可能是表头行
-                if best_non_empty >= 5 and best_matches > 0:
-                    print(f"选择第 {best_row+1} 行作为表头行（基于非空单元格）: 非空单元格={best_non_empty}")
-                    return best_row
-
-            # 备选策略：查找第一个包含"Reference"或"PN"关键词的行
-            key_header_terms = ["reference", "ref", "pn", "partnumber", "part number", "位号", "料号"]
-            for row_idx in range(min(max_rows_to_check, len(df_preview))):
-                row = df_preview.iloc[row_idx]
-                for cell in row:
-                    if pd.notna(cell):
-                        cell_str = str(cell).strip().lower()
-                        if any(term == cell_str or term in cell_str for term in key_header_terms):
-                            print(f"备选策略: 选择第 {row_idx+1} 行作为表头行（发现关键表头词）: {cell_str}")
-                            return row_idx
-
-            # 如果无法确定，默认返回0（第一行）
-            print("无法确定表头行，使用第1行作为默认表头行")
-            return 0
-        except Exception as e:
-            print(f"检测表头行时出错: {str(e)}")
-            return 0  # 出错时默认使用第一行
-
     def ask_user_for_column(self, column_names, column_type='reference'):
         """
         弹出对话框，让用户选择表头列并选择是否记住选择
@@ -5254,6 +3696,20 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             column_type: 列类型，可以是 'reference'(位号列), 'pn'(料号列),
                         'description'(描述列), 'manufacturer'(制造商列), 'mfr_pn'(厂商料号列)等
         """
+        if threading.current_thread() is not threading.main_thread():
+            # Tk dialogs, including wait_window, must run on the UI thread.
+            from concurrent.futures import Future
+            result = Future()
+
+            def choose():
+                try:
+                    result.set_result(self.ask_user_for_column(column_names, column_type))
+                except Exception as exc:
+                    result.set_exception(exc)
+
+            self.master.after(0, choose)
+            return result.result()
+
         # 根据列类型设置窗口标题和提示文本
         titles = {
             'reference': "选择位号列",
@@ -5294,7 +3750,7 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         root = tk.Toplevel(self.master)
         root.title(title)
         root.withdraw()  # 先隐藏窗口
-        root.transient(self.master)
+        root.transient(self.master.winfo_toplevel())
         root.grab_set()
 
         frame = ttk.Frame(root, padding=10)
@@ -5487,15 +3943,30 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         except Exception as e:
             print(f"保存设置出错: {str(e)}")
 
-    def process_pdf(self, ref_designators):
-        """
-        使用多进程并行处理PDF页面，提高搜索和标注效率，并防止UI卡顿
+    def _annotation_info(self):
+        """位号下保留每个物料及其对应的制造商信息，不随 BOM 行顺序改变。"""
+        fields = ("Item", "PN", "Description", "MfrPN", "Manufacturer")
+        rows = defaultdict(set)
+        for _, row, dnp in self._bom_records(self.bom_df):
+            if dnp:
+                continue
+            part = tuple(str(row.get(key, "")).strip() for key in fields)
+            for ref in split_refs(row.get("Reference", "")):
+                rows[ref].add(part)
+        checks = getattr(self, "validation_results", {})
+        duplicates = {item["ref"] for item in checks.get("duplicate_refs", ())}
+        info = {}
+        for ref, records in rows.items():
+            parts = [dict(zip(fields, part)) for part in sorted(records)]
+            if len(parts) == 1:
+                info[ref] = parts[0]
+            else:
+                relation = "重复位号，需复核" if ref in duplicates or not checks else "同组替代料"
+                info[ref] = {"parts": parts, "relationship": relation}
+        return info
 
-        优化特性：
-        - 自动根据CPU核心数计算最佳线程数(核心数×1.5)，在性能与资源消耗间取得平衡
-        - 使用多处理进程隔离PDF处理，避免UI卡顿
-        - 实时更新处理进度
-        """
+    def process_pdf(self, ref_designators):
+        """子进程处理 PDF，实时回传进度。"""
         # 确保ref_designators不为None且是列表
         if not ref_designators or not isinstance(ref_designators, list):
             raise ValueError("参数 ref_designators 必须是非空列表")
@@ -5504,12 +3975,8 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         result_queue = Queue()
         progress_queue = Queue()
 
-        # 自动计算最佳线程数
-        cpu_cores = os.cpu_count() or 4
-        num_threads = min(32, max(4, int(cpu_cores * 1.5)))
-
-        # 确保有bom_header_mapping
-        header_mapping = getattr(self, 'bom_header_mapping', None)
+        add_annotation = self.add_annotation_var.get()
+        bom_info = self._annotation_info() if add_annotation else {}
 
         # 创建新进程处理PDF，避免UI卡顿
         pdf_process = Process(
@@ -5517,13 +3984,12 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
             args=(
                 self.pdf_path,                # PDF文件路径
                 ref_designators,              # 位号列表
-                num_threads,                  # 线程数
+                1,                            # 单文档顺序处理
                 self.highlight_color,         # 高亮颜色
                 result_queue,                 # 结果队列
                 progress_queue,               # 进度队列
-                self.add_annotation_var.get(),# 是否添加注解
-                self.bom_path,                # BOM文件路径
-                header_mapping                # 表头映射
+                add_annotation,
+                bom_info
             ),
             daemon=True,  # 设置为后台进程，主进程退出时自动终止
             name="PDF_Processor"  # 设置进程名称，便于调试
@@ -5537,49 +4003,35 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
         last_progress = 0
         result = None
 
-        # 每100ms检查一次进度更新，避免阻塞UI线程
-        check_interval = 0.1  # 秒
-        start_time = time.time()
-
-        while pdf_process.is_alive() or not progress_queue.empty() or not result_queue.empty():
-            # 处理所有待处理的进度消息
-            while not progress_queue.empty():
+        # 不依赖 multiprocessing.Queue.empty()，子进程退出后再尝试读取最终结果。
+        while True:
+            while True:
                 try:
                     msg = progress_queue.get_nowait()
-                    msg_type = msg[0]
-
-                    if msg_type == "progress":
-                        progress_value = msg[1]
-                        if progress_value > last_progress:
-                            last_progress = progress_value
-                            self.message_queue.put(("progress", progress_value))
-                    elif msg_type == "warning":
-                        self.message_queue.put(("text", f"警告: {msg[1]}\n", False))
-                except:
+                except queue.Empty:
                     break
-
-            # 检查是否有结果数据
-            if result is None and not result_queue.empty():
+                if msg[0] == "progress" and msg[1] > last_progress:
+                    last_progress = msg[1]
+                    self.message_queue.put(("progress", last_progress))
+                elif msg[0] == "warning":
+                    self.message_queue.put(("text", f"警告: {msg[1]}\n", False))
+            if result is None:
                 try:
-                    result = result_queue.get_nowait()
-                except:
+                    result = result_queue.get(timeout=0.1)
+                except queue.Empty:
                     pass
-
-            # 如果进程仍在运行，等待一小段时间再检查
-            if pdf_process.is_alive():
-                time.sleep(check_interval)
-            else:
-                # 进程已结束但仍未获取结果，再等待一小段时间
+            if result is not None:
+                pdf_process.join(timeout=0.1)
+            if not pdf_process.is_alive():
                 if result is None:
-                    time.sleep(0.05)
-                else:
-                    break
-
-        # 确保进程已终止
-        if pdf_process.is_alive():
-            print("PDF处理进程仍在运行，尝试终止...")
-            pdf_process.terminate()
-            pdf_process.join(timeout=1.0)
+                    try:
+                        result = result_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        pass
+                break
+        pdf_process.join()
+        result_queue.close()
+        progress_queue.close()
 
         # 如果没有获取到结果，创建一个错误结果
         if result is None:
@@ -5587,7 +4039,8 @@ BOM检查工具是一款高效的PCB原理图校验解决方案，能够：
                 'error': "未能从PDF处理进程获取结果",
                 'total': len(ref_designators),
                 'found': 0,
-                'not_found': ref_designators,
+                'not_found': [],
+                'pending': ref_designators,
                 'output_pdf': None
             }
 

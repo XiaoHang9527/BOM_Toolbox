@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 
 APP_TITLE = "BOM 工具箱"
-APP_VERSION = "1.0"
+APP_VERSION = "1.2.0"
 UNIFIED_UPDATE_REPO = "XiaoHang9527/BOM_Toolbox"
 UNIFIED_UPDATE_API_URL = f"https://api.github.com/repos/{UNIFIED_UPDATE_REPO}/releases/latest"
 
@@ -29,7 +29,7 @@ TOOLS = {
     },
     "comparer": {
         "title": "BOM 比对",
-        "description": "对比两份 BOM 并生成差异报告",
+        "description": "筛选差异、定位源行并导出报告",
         "accent": "#C2410C",
     },
 }
@@ -51,12 +51,6 @@ def resource_path(name):
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS) / name
     return app_dir() / name
-
-
-def install_excel_compat():
-    from bom_toolbox_core.bom_excel_compat import install_pandas_read_excel_patch
-
-    install_pandas_read_excel_patch()
 
 
 class EmbeddedToolFrame(tk.Frame):
@@ -720,7 +714,7 @@ class BOMToolboxApp:
         sidebar.grid_propagate(False)
 
         ttk.Label(sidebar, text="BOM 工具箱", style="Brand.TLabel").pack(anchor="w")
-        ttk.Label(sidebar, text=f"V{APP_VERSION} | 小航 2026.5.21", style="BrandSub.TLabel").pack(anchor="w", pady=(8, 24))
+        ttk.Label(sidebar, text=f"V{APP_VERSION} | 小航 2026.12.24", style="BrandSub.TLabel").pack(anchor="w", pady=(8, 24))
 
         for tool_id, tool in TOOLS.items():
             button = tk.Button(
@@ -835,7 +829,7 @@ class BOMToolboxApp:
         intro_items = [
             ("BOM 替代料", "根据替代料关系表处理 BOM，生成带替代料信息的新 BOM；也可单独合并相同物料位号。"),
             ("BOM 检查", "检查 BOM 数据一致性；可选 PDF 原理图，生成位号标注 PDF 和检查报告。"),
-            ("BOM 比对", "对比两份 BOM 的物料、位号、数量和描述差异，并生成差异报告。"),
+            ("BOM 比对", "按类型、位号或料号筛选差异，联动定位两份 BOM 的源行，导出完整报告及 Excel 明细。"),
         ]
 
         for row, (title, desc) in enumerate(intro_items, start=2):
@@ -910,7 +904,6 @@ class BOMToolboxApp:
 
     def load_tool(self, tool_id, page):
         try:
-            install_excel_compat()
             if tool_id == "swap":
                 from bom_toolbox_core import BOMSwap
 
@@ -1076,6 +1069,16 @@ def main():
         except RuntimeError:
             pass
 
+    if sys.argv[1:] == ["--self-test"]:
+        from bom_toolbox_core.desktop_selftest import run
+        try:
+            run(BOMToolboxApp)
+        except Exception:
+            if sys.stderr is not None:
+                import traceback
+                traceback.print_exc()
+            raise SystemExit(1)
+        return
     os.chdir(app_dir())
     root = tk.Tk()
     BOMToolboxApp(root)
@@ -1084,3 +1087,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

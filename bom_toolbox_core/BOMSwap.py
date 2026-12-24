@@ -1,8 +1,11 @@
-﻿import argparse
+import argparse
 import logging
 import pandas as pd
 from pathlib import Path
-from pathlib import Path
+from copy import copy
+from itertools import chain
+import re
+from contextlib import contextmanager
 import os
 import time
 import sys
@@ -13,7 +16,7 @@ from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox, StringVar
 import tkinter.messagebox
-from threading import Thread
+from threading import Thread, current_thread, main_thread
 import traceback  # 增加traceback模块用于详细错误信息
 
 if __name__ == "__main__":
@@ -34,7 +37,8 @@ try:
     from packaging import version as pkg_version
 except ImportError:
     from bom_toolbox_core.optional_dependency_compat import version as pkg_version
-from bom_toolbox_core.bom_excel_compat import ensure_xlsx_for_openpyxl
+from bom_toolbox_core.bom_excel_compat import FILE_TYPES, read_table, split_refs
+from bom_toolbox_core.import_preview import choose_options
 from bom_toolbox_core.shared_config import get_config_path, load_section, save_section
 
 # 定义版本信息和更新相关常量
@@ -545,7 +549,7 @@ def parse_args():
 
 import tkinter as tk
 from tkinter import filedialog, ttk
-from threading import Thread
+from threading import Thread, current_thread, main_thread
 import tkinter.messagebox
 
 def create_gui(parent=None, embedded=False):
@@ -676,6 +680,7 @@ def create_gui(parent=None, embedded=False):
 
     # 初始化全局变量
     status_var = tk.StringVar()
+    _import_selections.clear()
     bom_var = tk.StringVar()
     sub_var = tk.StringVar()
     merge_only_var = tk.BooleanVar(value=False)
@@ -832,9 +837,30 @@ def create_gui(parent=None, embedded=False):
     button_frame = ttk.Frame(main_frame)
     button_frame.pack(fill='x', pady=(0, 8))  # 减小操作按钮下方间距，原来是10
 
+    def start_processing():
+        # 本次处理期间固定两个输入槽及其预览设置，防止切换文件与后台读取交错。
+        controls = (start_button, bom_button, sub_button, bom_entry, sub_entry, merge_only_check)
+        for widget in controls:
+            widget.configure(state="disabled")
+
+        def finish():
+            for widget in controls:
+                widget.configure(state="normal")
+            if merge_only_var.get():
+                sub_button.configure(state="disabled")
+                sub_entry.configure(state="disabled")
+
+        def run():
+            try:
+                process_files()
+            finally:
+                parent_window.after(0, finish)
+        parent_window = start_button.winfo_toplevel()
+        Thread(target=run).start()
+
     # 开始处理按钮
     start_button = ttk.Button(button_frame, text='开始处理',
-                            command=lambda: Thread(target=process_files).start(),
+                            command=start_processing,
                             style='Primary.TButton',
                             width=12)  # 减小按钮宽度，原来是15
     start_button.pack(side='left')
@@ -931,6 +957,16 @@ def create_gui(parent=None, embedded=False):
     if owns_root:
         root.mainloop()
 
+_import_selections = {}
+
+
+def _options_for(slot, path):
+    selected = _import_selections.get(slot)
+    if selected and selected[0] == os.path.normcase(os.path.abspath(path)):
+        return selected[1]
+    return None
+
+
 def select_file(var, ext, is_sub_file=False):
     """选择文件
 
@@ -956,14 +992,24 @@ def select_file(var, ext, is_sub_file=False):
             # 确保桌面路径存在，不存在则使用用户主目录
             initial_dir = desktop_dir if os.path.exists(desktop_dir) else os.path.expanduser("~")
 
-    excel_pattern = '*.xlsx;*.xls' if ext in ('xlsx', 'xls') else f'*.{ext}'
     filename = filedialog.askopenfilename(
-        filetypes=[('Excel文件', excel_pattern)],
+        filetypes=FILE_TYPES,
         initialdir=initial_dir  # 使用设置的初始目录
     )
 
     if filename:
+        slot = "sub" if is_sub_file else "bom"
+        required = ("pn", "attribute") if is_sub_file else ("pn", "reference")
+        try:
+            options = choose_options(root, filename, dict(config[f"{slot}_header_mapping"]), required=required)
+        except Exception as exc:
+            show_custom_error("导入预览失败", translate_error_to_chinese(exc))
+            return
+        if options is None:
+            return
+        _import_selections[slot] = (os.path.normcase(os.path.abspath(filename)), options)
         var.set(filename)
+        set_output_action_buttons_state(False)
 
         # 如果是BOM文件，保存目录到配置
         if not is_sub_file:
@@ -1465,7 +1511,7 @@ def count_references(reference_text):
         return 0
 
     # 拆分位号并去除空位号
-    references = [ref.strip() for ref in str(reference_text).split(',') if ref.strip()]
+    references = split_refs(reference_text)
     return len(references)
 
 def normalize_material_number(value):
@@ -1511,10 +1557,13 @@ def show_custom_error(title, message, parent=None):
     if parent is None:
         parent = root
 
+    if current_thread() is not main_thread():
+        parent.after(0, lambda: show_custom_error(title, message, parent))
+        return
     # 创建对话框
     error_dialog = tk.Toplevel(parent)
     error_dialog.title(title)
-    error_dialog.transient(parent)  # 设置为父窗口的子窗口
+    error_dialog.transient(parent.winfo_toplevel())  # 设置为父窗口的子窗口
     error_dialog.grab_set()  # 模态对话框
 
     # 设置窗口尺寸和位置
@@ -1578,6 +1627,8 @@ def show_custom_error(title, message, parent=None):
 
 def translate_error_to_chinese(error):
     """将英文错误信息转换为中文错误信息"""
+    if isinstance(error, ValueError):
+        return str(error)
     # 常见错误信息的中英文映射
     error_mapping = {
         # 文件操作相关错误
@@ -1650,6 +1701,203 @@ def translate_error_to_chinese(error):
     # 如果没有匹配到任何已知错误，返回原始错误信息
     return f"程序错误：{error_str}"
 
+def _item_order(value):
+    match = re.fullmatch(r"([0-9]+)(?:[.]([0-9]+))?", str(value).strip())
+    return (0, int(match[1]), int(match[2] or 0)) if match else (1, 0, 0)
+
+
+def _prepare_fields(table, configured):
+    """预览中未映射的源列不能被默认字段误用或被新计算的数量覆盖。"""
+    frame = to_mutable_dataframe(table.data)
+    mapping = {**configured, **table.columns}
+    for key, label in configured.items():
+        if key in table.columns or label not in frame.columns:
+            continue
+        if label in table.columns.values():
+            raise ValueError(f"默认输出列「{label}」已被其他字段使用，请检查列映射。")
+        unused = f"{label}（未映射）"
+        while unused in frame.columns or unused in mapping.values():
+            unused += "_"
+        frame.rename(columns={label: unused}, inplace=True)
+    return frame, mapping
+
+
+def _merge_sources(frame, mapping, source_rows, dnp_rows):
+    """原 BOM 先合并同料号且属性相同的装配行，再为各装配组独立插入替代料。"""
+    pn, item, ref, qty = (mapping[k] for k in ("pn", "item", "reference", "quantity"))
+    metadata = [col for col in frame if col not in (item, ref, qty)]
+    # 已有 1.1、1.2 等分组必须一起保留，不能与另一组中的相同料号合并。
+    groups = {}
+    for label, part in zip(frame[item], frame[pn]):
+        match = re.fullmatch(r"(\d+)\.\d+", str(label))
+        if match:
+            groups.setdefault(match[1], set()).add(part)
+    existing = {key for key, parts in groups.items() if len(parts) > 1}
+    candidates = {}
+    entries = []
+    variants = {}
+    for idx, row in zip(frame.index, frame.to_dict("records")):
+        part = row[pn]
+        label = str(row[item])
+        base, dot, suffix = label.partition(".")
+        group = base if dot and base in existing and suffix.isdecimal() else None
+        assigned = row.get("操作类型", "")
+        dnp = source_rows[idx] in dnp_rows
+        if dnp or not part or not row[ref] or assigned or group is not None:
+            entries.append((row, group, dnp))
+            continue
+        key = tuple(row[c] for c in metadata)
+        variants.setdefault(part, {}).setdefault(key, source_rows[idx])
+        if key not in candidates:
+            candidates[key] = []
+            entries.append((row, None, False))
+        candidates[key].append(row)
+    merged = []
+    for rows in candidates.values():
+        row = rows[0]
+        if len(rows) > 1:
+            refs = dict.fromkeys(r for member in rows for r in split_refs(member[ref]))
+            row[ref] = ",".join(refs)
+            merged.append({**row, "合并行数": len(rows), "合并后位号数": len(refs)})
+        row[qty] = count_references(row[ref])
+    conflicts = [f"料号「{key}」的原表第 {'、'.join(map(str, choices.values()))} 行物料属性不同，已分开保留。"
+                 for key, choices in variants.items() if len(choices) > 1]
+    return entries, merged, conflicts
+
+
+def _relation_groups(frame, columns):
+    """只允许同一组中完全一致的重复记录。"""
+    pn, attr = columns["pn"], columns["attribute"]
+    valid = frame[(frame[pn] != "") & (frame[attr] != "")]
+    if valid.empty:
+        raise ValueError("替代料表没有同时填写料号和替代属性的数据。")
+    by_pn = {}
+    fields = [columns[key] for key in ("pn", "part", "description", "mfr_pn", "manufacturer")
+              if columns[key] in valid]
+    for group_id, group in valid.groupby(attr, sort=False):
+        members = group.drop_duplicates(fields)
+        if members[pn].duplicated().any():
+            part = members.loc[members[pn].duplicated(), pn].iloc[0]
+            raise ValueError(f"替代料组「{group_id}」中料号「{part}」有不同物料属性，请先核对。")
+        if len(members) > 1:
+            records = members.to_dict("records")
+            for member in records:
+                by_pn.setdefault(member[pn], []).append(records)
+    return by_pn
+
+
+def _expand_sources(entries, mapping, sub_mapping, groups):
+    """每个原始装配位置独立生成替代行，决不按替代料号跨主料合并。"""
+    pn, item, ref, qty = (mapping[k] for k in ("pn", "item", "reference", "quantity"))
+    sub_pn, attr = sub_mapping["pn"], sub_mapping["attribute"]
+    result = []
+    assigned_numbers = {}
+    number = matched = inserted = 0
+    for source, existing, dnp in entries:
+        row = source.copy()
+        if existing is not None:
+            if existing not in assigned_numbers:
+                number += 1
+                assigned_numbers[existing] = number
+            row[item] = f"{assigned_numbers[existing]}.{str(source[item]).split('.')[1]}"
+            result.append(row)
+            continue
+        number += 1
+        row[item] = str(number)
+        result.append(row)
+        if dnp or not row[ref] or row.get("操作类型") or row[pn] not in groups:
+            continue
+        matched += 1
+        row[item] = f"{number}.1"
+        row["操作类型"] = "保留"
+        alternatives = set()
+        for group in groups[row[pn]]:
+            for member in group:
+                candidate = member[sub_pn]
+                if candidate == row[pn]:
+                    continue
+                if candidate in alternatives:
+                    raise ValueError(f"料号「{row[pn]}」和「{candidate}」同时属于多个替代组，请先核对关系表。")
+                alternatives.add(candidate)
+                replacement = {
+                    item: f"{number}.{len(alternatives) + 1}", pn: candidate,
+                    ref: row[ref], qty: row[qty], "操作类型": "替代插入",
+                }
+                for key in ("part", "description", "mfr_pn", "manufacturer"):
+                    fallback = row.get(mapping[key], "") if key in ("part", "description") else ""
+                    replacement[mapping[key]] = member.get(sub_mapping[key], fallback)
+                if attr in replacement:
+                    raise ValueError(f"替代属性列「{attr}」与 BOM 输出字段冲突，请修改映射。")
+                replacement[attr] = member[attr]
+                result.append(replacement)
+                inserted += 1
+    return pd.DataFrame(result, dtype=object), matched, inserted
+
+
+def _check_excel_limits(data, header, pn_col):
+    if len(data) + header > 1048576 or len(data.columns) > 16384:
+        raise ValueError("结果行数或列数超过 Excel 限制，请分批处理。")
+    pn_idx = data.columns.get_loc(pn_col)
+    for index, row in enumerate(chain([data.columns], data.itertuples(index=False, name=None)), header):
+        for col, value in zip(data.columns, row):
+            if isinstance(value, str) and len(value.encode("utf-16-le")) > 2 * 32767:
+                raise ValueError(f"结果第 {index} 行（料号 {str(row[pn_idx])[:48]}）的「{col}」超过 Excel "
+                                 "单元格 32767 字符限制，已停止保存以避免截断。请分批处理。")
+
+
+def _verify_output(path, table, data):
+    """对照写入前的数据逐格回读，避免截断、标识符变形或列错位。"""
+    with path.open("rb") as stream:
+        book = openpyxl.load_workbook(stream, read_only=True, data_only=False, keep_links=False)
+        try:
+            sheet = book[table.sheet]
+            if sheet.max_row != table.header + len(data):
+                raise ValueError("输出回读校验失败，结果行数与预期不同。")
+            actual_rows = sheet.iter_rows(min_row=table.header, max_col=len(data.columns))
+            expected_rows = chain([data.columns], data.itertuples(index=False, name=None))
+            for r, expected in enumerate(expected_rows, table.header):
+                actual = next(actual_rows, ())
+                if len(actual) != len(expected):
+                    raise ValueError(f"输出回读校验失败，第 {r} 行列数不符。")
+                for col, value, cell in zip(data.columns, expected, actual):
+                    if pd.isna(value) or value == "":
+                        value = None
+                    if cell.data_type == "f" or cell.value != value:
+                        raise ValueError(f"输出回读校验失败，第 {r} 行「{col}」内容不符。未覆盖已有文件。")
+        finally:
+            book.close()
+
+
+@contextmanager
+def _output_sheet(table, output_path, expected):
+    """Keep the other sheets intact. Publish only after the whole file saves."""
+    book = table.workbook
+    original = book[table.sheet]
+    index = book.index(original)
+    book.remove(original)
+    sheet = book.create_sheet(table.sheet, index)
+    book.active = sheet
+    if table.header > 1:
+        for row in original.iter_rows(max_row=table.header - 1):
+            for source in row:
+                if source.value is not None or source.has_style:
+                    cell = sheet.cell(source.row, source.column, source.value)
+                    cell.data_type = source.data_type
+                    cell._style = copy(source._style)
+        for area in original.merged_cells.ranges:
+            if area.max_row < table.header:
+                sheet.merge_cells(str(area))
+    yield sheet
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, suffix=".xlsx", delete=False) as temp:
+        temp_path = Path(temp.name)
+    try:
+        book.save(temp_path)
+        _verify_output(temp_path, table, expected)
+        os.replace(temp_path, output_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def process_files():
     try:
         # 记录开始时间
@@ -1684,849 +1932,107 @@ def process_files():
             return
 
         original_bom_path = bom_path
-        if Path(bom_path).suffix.lower() == '.xls':
-            update_status('正在转换 .xls BOM 文件...')
-            bom_path = ensure_xlsx_for_openpyxl(bom_path)
-
-        # 加载配置中的表头映射
         config = load_config()
-        bom_header_mapping = config['bom_header_mapping']  # BOM表头映射
-        sub_header_mapping = config['sub_header_mapping']  # 替代料表表头映射
-
-        # 获取BOM文件必需列表头
-        required_bom_columns = [
-            bom_header_mapping['item'],           # Item编号字段
-            bom_header_mapping['pn'],             # 物料编号字段
-            bom_header_mapping['part'],           # 零件字段
-            bom_header_mapping['reference'],      # 位号字段
-            bom_header_mapping['quantity'],       # 数量字段
-            bom_header_mapping['description'],    # 描述字段
-            bom_header_mapping['mfr_pn'],         # 制造商料号字段
-            bom_header_mapping['manufacturer']    # 制造商字段
-        ]
-
-        # 获取替代料表必需列表头
-        required_sub_columns = [
-            sub_header_mapping['pn'],             # 物料编号字段
-            sub_header_mapping['attribute']       # 替代料属性字段
-        ]
-
-        # 识别项目信息行
-        logging.info("开始识别项目信息行")
-        update_status('正在识别项目信息行...')
-
-        # 读取原始Excel文件以获取格式信息
-        original_wb = openpyxl.load_workbook(bom_path)
-        original_ws = original_wb.active
-
-        # 找到第一个包含必需列的行
-        header_row = None
-
-        for row_idx, row in enumerate(original_ws.iter_rows(min_row=1, max_row=original_ws.max_row), 1):
-            row_values = [str(cell.value).strip() if cell.value is not None else '' for cell in row]
-            # 检查是否至少有一半的必需列存在于当前行
-            matches = sum(1 for col in required_bom_columns if any(col.lower() == val.lower() for val in row_values))
-            if matches >= len(required_bom_columns) / 2:  # 如果有至少一半的列匹配
-                header_row = row_idx
-                # 记录实际找到的表头，用于后续处理
-                found_headers = {val.lower(): val for val in row_values if val}
-                # 更新last_used_header_mapping，记录实际使用的表头
-                for key, expected_header in bom_header_mapping.items():
-                    if expected_header.lower() in found_headers:
-                        config['last_used_header_mapping'][key] = found_headers[expected_header.lower()]
-                save_config(config)
-                break
-
-        if header_row is None:
-            raise ValueError("无法在BOM文件中找到必需列，请检查表头配置是否正确")
-
-        # 保存项目信息行
-        project_info_rows = []
-        for row_idx in range(1, header_row):
-            row_data = {}
-            for col_idx, cell in enumerate(original_ws[row_idx], 1):
-                # 保存样式属性而不是样式对象
-                row_data[col_idx] = {
-                    'value': cell.value,
-                    'font_name': cell.font.name,
-                    'font_size': cell.font.size,
-                    'font_bold': cell.font.bold,
-                    'fill_type': cell.fill.fill_type,
-                    'fill_color': cell.fill.start_color.rgb if cell.fill.start_color else None,
-                    'border_left': cell.border.left.style if cell.border.left else None,
-                    'border_right': cell.border.right.style if cell.border.right else None,
-                    'border_top': cell.border.top.style if cell.border.top else None,
-                    'border_bottom': cell.border.bottom.style if cell.border.bottom else None,
-                    'alignment_horizontal': cell.alignment.horizontal,
-                    'alignment_vertical': cell.alignment.vertical,
-                    'number_format': cell.number_format
-                }
-            project_info_rows.append(row_data)
-
-        # 更新进度
+        update_status("正在识别 BOM 工作表和表头...")
+        table = read_table(bom_path, config["bom_header_mapping"], preserve=True,
+                           options=_options_for("bom", bom_path))
+        header_row = table.header
+        bom_df, bom_header_mapping = _prepare_fields(table, config["bom_header_mapping"])
+        item_col = bom_header_mapping["item"]
+        if item_col not in bom_df:
+            bom_df.insert(0, item_col, range(1, len(bom_df) + 1))
+        if len(set(bom_header_mapping.values())) != len(bom_header_mapping):
+            raise ValueError("BOM 表头映射冲突，请检查是否有多个字段指定了同一列。")
+        if not bom_df[bom_header_mapping["pn"]].ne("").any():
+            raise ValueError(f"{table.location} 下没有有效料号。")
         update_progress(10)
 
-        # 使用pandas读取BOM文件，跳过项目信息行
-        logging.info(f"读取BOM文件: {bom_path}，跳过前 {header_row-1} 行")
-        bom_df = to_mutable_dataframe(pd.read_excel(bom_path, dtype={bom_header_mapping['item']: str}, skiprows=header_row-1))
-        logging.info(f"BOM文件列: {list(bom_df.columns)}")
-
-        # 单独读取替代料表，不应用项目信息行的跳过
-        if merge_only:
-            sub_df = pd.DataFrame()
-            logging.info("仅合并模式：跳过替代料表读取")
-        else:
-            logging.info(f"读取替代料表: {sub_path}")
-            try:
-                sub_df = to_mutable_dataframe(pd.read_excel(sub_path, dtype={sub_header_mapping['pn']: str}))
-                logging.info(f"替代料表列: {list(sub_df.columns)}")
-            except Exception as e:
-                error_msg = translate_error_to_chinese(e)
-                logging.error(f"读取替代料表失败: {e}")
-
-                # 使用自定义错误对话框
-                error_details = f"读取替代料表时出错：\n\n{error_msg}\n\n请检查文件格式是否正确。"
-                show_custom_error('读取文件错误', error_details)
-                return
-
-        # 确保BOM文件表头字段存在（不区分大小写）
-        missing_bom_fields = []
-        # 创建列名的小写映射，用于不区分大小写的匹配
-        columns_lower = {col.lower(): col for col in bom_df.columns}
-
-        for field, header in bom_header_mapping.items():
-            # 检查表头是否存在（不区分大小写）
-            if header.lower() in columns_lower:
-                # 如果存在但大小写不同，使用实际的列名替换配置中的列名
-                actual_column = columns_lower[header.lower()]
-                if actual_column != header:
-                    logging.info(f"表头大小写不同，使用实际列名: '{actual_column}' 替代 '{header}'")
-                    bom_header_mapping[field] = actual_column
-            else:
-                missing_bom_fields.append(header)
-                # 对于Description列，提供特殊处理
-                if field == 'description':
-                    tkinter.messagebox.showwarning('警告', f'BOM文件中未找到表头 "{header}"，请检查表头配置')
-                else:
-                    tkinter.messagebox.showwarning('警告', f'BOM文件中未找到表头 "{header}"，请检查表头配置')
-
-        if missing_bom_fields:
-            logging.warning(f"BOM文件缺少以下字段: {missing_bom_fields}")
-
-            # 如果缺少Description列，添加一个空列以避免后续处理错误
-            if bom_header_mapping['description'] not in bom_df.columns:
-                bom_df[bom_header_mapping['description']] = ""
-                logging.info(f"已添加空的Description列: {bom_header_mapping['description']}")
-
+        sub_header_mapping = dict(config["sub_header_mapping"])
         if not merge_only:
-            # 确保替代料表表头字段存在（不区分大小写）
-            missing_sub_fields = {'required': [], 'optional': []}
-            # 创建列名的小写映射，用于不区分大小写的匹配
-            sub_columns_lower = {col.lower(): col for col in sub_df.columns}
+            update_status("正在读取替代料表...")
+            sub = read_table(sub_path, sub_header_mapping, required=("pn", "attribute"),
+                             options=_options_for("sub", sub_path))
+            sub_df, sub_header_mapping = _prepare_fields(sub, sub_header_mapping)
 
-            for field, header in sub_header_mapping.items():
-                # 检查表头是否存在（不区分大小写）
-                if header.lower() in sub_columns_lower:
-                    # 如果存在但大小写不同，使用实际的列名替换配置中的列名
-                    actual_column = sub_columns_lower[header.lower()]
-                    if actual_column != header:
-                        logging.info(f"替代料表表头大小写不同，使用实际列名: '{actual_column}' 替代 '{header}'")
-                        sub_header_mapping[field] = actual_column
-                else:
-                    # 只检查必需的替代料表字段
-                    if field in ['pn', 'attribute']:  # 只检查物料编号和属性字段
-                        missing_sub_fields['required'].append(header)
-                        tkinter.messagebox.showwarning('警告', f'替代料表中未找到必需的表头 "{header}"，请检查表头配置')
-                    else:  # 其他字段为可选
-                        missing_sub_fields['optional'].append(header)
-                        tkinter.messagebox.showwarning('警告', f'替代料表中未找到可选的表头 "{header}"，部分信息可能无法显示')
-
-            if missing_sub_fields['required'] or missing_sub_fields['optional']:
-                logging.warning(f"替代料表缺少字段: 必需={missing_sub_fields['required']}, 可选={missing_sub_fields['optional']}")
-
-                # 如果缺少Description列，添加一个空列以避免后续处理错误
-                if sub_header_mapping['description'] not in sub_df.columns:
-                    sub_df[sub_header_mapping['description']] = ""
-                    logging.info(f"已添加空的Description列到替代料表: {sub_header_mapping['description']}")
-
-        # 先对原始BOM的item进行顺序编号
-        logging.info("开始对原始BOM进行item重新编号")
-        update_status('正在对原始BOM进行item重新编号...')
-
-        # 创建临时列，提取主序号和子序号
-        item_col = bom_header_mapping['item']
-        bom_df['主序号'] = bom_df[item_col].apply(
-            lambda x: int(str(x).split('.')[0]) if not pd.isna(x) and '.' in str(x) else
-                     int(x) if not pd.isna(x) and str(x).isdigit() else 999999
-        )
-
-        bom_df['子序号'] = bom_df[item_col].apply(
-            lambda x: int(str(x).split('.')[1]) if not pd.isna(x) and '.' in str(x) else 0
-        )
-
-        # 按主序号和子序号排序
-        bom_df = bom_df.sort_values(['主序号', '子序号'])
-
-        # 重新编号（从1开始的连续数字）
-        new_items = []
-        current_item = 1
-
-        for idx, row in bom_df.iterrows():
-            if row['子序号'] == 0:  # 普通行
-                new_items.append(str(current_item))
-                current_item += 1
-            else:  # 已有子序号的行也转为普通序号
-                new_items.append(str(current_item))
-                current_item += 1
-
-        # 更新Item列
-        bom_df[item_col] = new_items
-
-        # 删除临时列
-        bom_df = bom_df.drop(['主序号', '子序号'], axis=1)
-
-        # 更新进度
+        source_rows = table.data.attrs.get("source_rows", list(range(header_row + 1, header_row + 1 + len(bom_df))))
+        dnp_rows = set(table.data.attrs.get("dnp_rows", ()))
+        bom_df = bom_df.sort_values(item_col, key=lambda col: col.map(_item_order), kind="stable")
         update_progress(20)
 
-        # TODO: 实现核心处理逻辑
-
-        # 设置默认输出路径
         output_suffix = '_合并.xlsx' if merge_only else '_替代料.xlsx'
-        output_path = Path(original_bom_path).parent / (Path(original_bom_path).stem + output_suffix)
-
-        # 更新进度（解析完成）
-        update_progress(30)
-
-        # 获取映射后的列名
+        output_path = Path(original_bom_path).with_name(Path(original_bom_path).stem + output_suffix)
         pn_col = bom_header_mapping['pn']
         ref_col = bom_header_mapping['reference']
         desc_col = bom_header_mapping['description']
         mfr_pn_col = bom_header_mapping['mfr_pn']
         mfr_col = bom_header_mapping['manufacturer']
-        quantity_col = bom_header_mapping['quantity']
-        part_col = bom_header_mapping['part']
+        if "操作类型" in bom_header_mapping.values():
+            raise ValueError("「操作类型」用于标识替代关系，请勿映射为其他字段。")
 
-        # 替代料表列名
-        sub_pn_col = sub_header_mapping['pn']
-        sub_part_col = sub_header_mapping['part']  # 添加零件字段
-        sub_desc_col = sub_header_mapping['description']
-        sub_mfr_pn_col = sub_header_mapping['mfr_pn']
-        sub_mfr_col = sub_header_mapping['manufacturer']
-        attr_col = sub_header_mapping['attribute']
+        # 不贴装行按原表行号定位，不使用排序后的行位置判断。
+        mounted = [source_rows[idx] not in dnp_rows for idx in bom_df.index]
+        bom_df.loc[mounted, pn_col] = bom_df.loc[mounted, pn_col].map(normalize_material_number)
+        bom_df.loc[mounted, ref_col] = bom_df.loc[mounted, ref_col].map(lambda value: ",".join(split_refs(value)))
+        total_count = len(bom_df)
+        original_ref_count = sum(count_references(row[ref_col]) for row in bom_df.loc[mounted].to_dict("records")
+                                 if row.get("操作类型") != "替代插入")
+        dnp_ref_count = sum(count_references(value) for idx, value in bom_df[ref_col].items()
+                            if source_rows[idx] in dnp_rows)
+        groups_by_pn = {}
+        if not merge_only:
+            if output_path.resolve() == Path(sub_path).resolve():
+                raise ValueError("输出路径与替代料表相同，请先更改替代料表文件名。")
+            sub_pn_col = sub_header_mapping['pn']
+            sub_df[sub_pn_col] = sub_df[sub_pn_col].map(normalize_material_number)
+            groups_by_pn = _relation_groups(sub_df, sub_header_mapping)
+        update_progress(40)
 
-        # 检查必需字段
-        if pn_col not in bom_df.columns:
-            error_msg = f"BOM文件缺少必需列：{pn_col}"
-            logging.error(error_msg)
-            tkinter.messagebox.showerror('错误', error_msg)
+        update_status("正在合并原始装配行...")
+        entries, merged_materials, warnings = _merge_sources(bom_df, bom_header_mapping, source_rows, dnp_rows)
+        if dnp_rows:
+            warnings.append(f"不贴装 {len(dnp_rows)} 行，共 {dnp_ref_count} 个位号，保留数量和标识，不参与合并或添加替代料。")
+        no_ref = int((bom_df.loc[mounted, ref_col] == "").sum())
+        if no_ref:
+            warnings.append(f"{no_ref} 行没有位号，保留原数量，不参与合并或添加替代料。")
+        if any(key or row.get("操作类型") for row, key, dnp in entries if not dnp):
+            warnings.append("原表已有分组或操作标记，对应行单独保留，不重复添加替代料。")
+        if merge_only and not merged_materials:
+            update_progress(100)
+            message = "没有可直接合并的物料，未生成新文件。"
+            if warnings:
+                update_status("\n".join([message, *warnings]), "#A05A00")
+                tkinter.messagebox.showwarning("请复核", "\n".join([message, *warnings[:6]]))
+            else:
+                update_status(message, "green")
+                tkinter.messagebox.showinfo("无需合并", message)
             return
 
-        if not merge_only:
-            # 检查替代料表必需字段
-            missing_cols = []
-            if sub_pn_col not in sub_df.columns:
-                missing_cols.append(sub_pn_col)
-            if attr_col not in sub_df.columns:
-                missing_cols.append(attr_col)
-
-            if missing_cols:
-                error_msg = f"替代料表缺少必需列：{', '.join(missing_cols)}"
-                logging.error(error_msg)
-                tkinter.messagebox.showerror('错误', error_msg)
-                return
-
-        # 统一BOM与替代料表的料号格式，避免同一料号因Excel数字/文本格式不同而无法匹配或合并。
-        bom_df[pn_col] = bom_df[pn_col].apply(normalize_material_number)
-        if not merge_only:
-            sub_df[sub_pn_col] = sub_df[sub_pn_col].apply(normalize_material_number)
-            logging.info("已统一BOM与替代料表PN列格式，用于替代组匹配和相同料号合并")
-        else:
-            logging.info("仅合并模式：已统一BOM PN列格式，用于相同料号合并")
-
-        # 记录当前使用的字段映射
-        logging.info(f"BOM 表头映射: {bom_header_mapping}")
-        if not merge_only:
-            logging.info(f"替代料表 表头映射: {sub_header_mapping}")
-            logging.info(f"替代料表列: {list(sub_df.columns)}")
-
-        # 确定要合并的替代料表字段
-        sub_columns_to_merge = [sub_pn_col, attr_col]  # 必需字段
-        columns_mapping = {sub_pn_col: pn_col, attr_col: 'sub_attr'}
-
-        # 添加可选字段，如果它们存在于替代料表中
-        if sub_part_col in sub_df.columns:
-            sub_columns_to_merge.append(sub_part_col)
-            columns_mapping[sub_part_col] = part_col
-        if sub_desc_col in sub_df.columns:
-            sub_columns_to_merge.append(sub_desc_col)
-            columns_mapping[sub_desc_col] = desc_col
-        if sub_mfr_pn_col in sub_df.columns:
-            sub_columns_to_merge.append(sub_mfr_pn_col)
-            columns_mapping[sub_mfr_pn_col] = mfr_pn_col
-        if sub_mfr_col in sub_df.columns:
-            sub_columns_to_merge.append(sub_mfr_col)
-            columns_mapping[sub_mfr_col] = mfr_col
-
-        # 合并BOM表和替代料表
-        if merge_only:
-            merged = to_mutable_dataframe(bom_df.copy())
-            logging.info("仅合并模式：跳过BOM与替代料表合并")
-        else:
-            try:
-                # 确保列名有效且存在
-                sub_columns_filtered = [col for col in sub_columns_to_merge if col in sub_df.columns]
-                if sub_columns_filtered:
-                    # 只使用有效列进行合并
-                    merged = to_mutable_dataframe(pd.merge(
-                        bom_df,
-                        sub_df[sub_columns_filtered].rename(columns={k: v for k, v in columns_mapping.items() if k in sub_columns_filtered}),
-                        on=pn_col,
-                        how='left'
-                    ))
-                else:
-                    merged = to_mutable_dataframe(bom_df.copy())
-                    logging.warning("没有可合并的替代料列，使用原始BOM数据")
-            except Exception as e:
-                error_msg = translate_error_to_chinese(e)
-                logging.error(f"合并BOM和替代料表失败: {e}")
-
-                # 使用自定义错误对话框
-                error_details = f"合并BOM和替代料表时出现问题：\n\n{error_msg}\n\n程序将使用原始BOM数据继续处理。"
-                show_custom_error('数据处理警告', error_details)
-                merged = to_mutable_dataframe(bom_df.copy())  # 出错时使用原始BOM数据
-
-        # 更新进度（合并完成）
         update_progress(60)
-
-        # 初始化替代料分组变量
-        valid_groups = []
-        valid_subs = pd.DataFrame()
-
-        # 替代料分组处理 - 只有当替代料表中有必需字段时才执行
-        if merge_only:
-            logging.info("仅合并模式：跳过替代料分组处理")
-        elif sub_pn_col in sub_df.columns and attr_col in sub_df.columns:
-            logging.info(f"开始替代料分组处理，使用属性字段: {attr_col}")
-
-            try:
-                # 筛选有效替代料（相同attribute值）
-                # 根据替代料表的attribute值进行分组
-                sub_groups = sub_df.groupby(attr_col)
-
-                # 优化：直接使用列表推导获取有效替代组
-                valid_groups = [group for _, group in sub_groups if len(group) > 1]
-
-                # 如果有有效替代组，合并为一个DataFrame，避免空DataFrame的警告
-                if valid_groups:
-                    valid_subs = to_mutable_dataframe(pd.concat(valid_groups).dropna(axis=1, how='all'))
-                else:
-                    valid_subs = pd.DataFrame()
-
-                logging.info(f"找到 {len(valid_groups)} 个有效替代组")
-            except Exception as e:
-                error_msg = translate_error_to_chinese(e)
-                logging.error(f"处理替代料分组时出错: {e}")
-
-                # 使用自定义错误对话框
-                error_details = f"处理替代料分组时出错：\n\n{error_msg}\n\n程序将不应用替代料分组功能。"
-                show_custom_error('数据处理警告', error_details)
-                valid_groups = []
-                valid_subs = pd.DataFrame()
-        else:
-            # 缺少必需字段时发出警告
-            missing_fields = []
-            if sub_pn_col not in sub_df.columns:
-                missing_fields.append(sub_pn_col)
-            if attr_col not in sub_df.columns:
-                missing_fields.append(attr_col)
-
-            logging.warning(f"替代料表缺少必需字段: {', '.join(missing_fields)}，跳过替代料分组处理")
-            tkinter.messagebox.showwarning('警告', f'替代料表缺少必需字段: {", ".join(missing_fields)}，无法进行替代料处理')
-
-        # 初始化统计变量
-        total_count = 0
-        matched_count = 0
-        unmatched_count = 0
-
-        # 新增统计变量
-        original_ref_count = 0  # 原始物料总位号数
-        substitute_count = 0    # 替代料的数量
-
-        # 生成新Item序号（原始行+替代行）
-        new_items = []
-        for idx, row in bom_df.iterrows():
-            total_count += 1
-            # 计算原始物料的位号数
-            if not pd.isna(row[ref_col]) and str(row[ref_col]).strip():
-                original_ref_count += count_references(row[ref_col])
-
-            # 查找所有包含当前物料的替代组
-            matched_groups = [
-                group for group in valid_groups
-                if row[pn_col] in group[pn_col].values
-            ]
-
-            # 仅在存在替代组时修改原始行Item编号
-            if matched_groups:
-                new_row = to_mutable_series(row)
-                # 确保 row[item_col] 是字符串类型，并处理可能的NaN值
-                if pd.isna(row[item_col]):
-                    original_item = "0"  # 如果Item为NaN，使用默认值0
-                else:
-                    # 尝试拆分Item值
-                    try:
-                        original_item = str(row[item_col]).split('.')[0]
-                    except:
-                        original_item = str(row[item_col])  # 如果拆分失败，使用完整值
-
-                # 计算Reference中的位号数量
-                reference_text = str(row[ref_col]) if not pd.isna(row[ref_col]) else ''
-                ref_count = count_references(reference_text)
-
-                new_row[item_col] = f"{original_item}.1"
-                new_row['操作类型'] = '保留'  # 显式设置操作类型
-                new_row[ref_col] = reference_text
-                new_row[quantity_col] = ref_count  # 根据位号数量更新Quantity
-                new_items.append(new_row)
-
-                substitute_counter = 2
-
-                for group in matched_groups:
-                    for sub_idx, sub_row in group.iterrows():
-                        if sub_row[pn_col] != row[pn_col]:
-                            # 计算Reference中的位号数量
-                            reference_text = row[ref_col] if not pd.isna(row[ref_col]) else ''
-                            ref_count = count_references(reference_text)
-
-                            # 统计替代料数量
-                            substitute_count += 1
-
-                            # 创建具有必要字段的替代料项
-                            sub_dict = {
-                                item_col: f"{original_item}.{substitute_counter}",
-                                pn_col: sub_row[pn_col],
-                                part_col: sub_row[sub_part_col] if sub_part_col in sub_row.index else row[part_col],  # 优先使用替代料表中的零件字段
-                                ref_col: reference_text,
-                                quantity_col: ref_count,  # 基于位号数量设置Quantity
-                                '操作类型': '替代插入'
-                            }
-
-                            # 安全地添加可选字段
-                            # 描述字段
-                            if desc_col in sub_row.index:
-                                sub_dict[desc_col] = sub_row[desc_col]
-                            elif desc_col in row.index:
-                                sub_dict[desc_col] = row[desc_col]
-                            else:
-                                sub_dict[desc_col] = ""
-
-                            # 制造商料号字段
-                            if mfr_pn_col in sub_row.index:
-                                sub_dict[mfr_pn_col] = sub_row[mfr_pn_col]
-                            elif mfr_pn_col in row.index:
-                                sub_dict[mfr_pn_col] = row[mfr_pn_col]
-
-                            # 制造商字段
-                            if mfr_col in sub_row.index:
-                                sub_dict[mfr_col] = sub_row[mfr_col]
-                            elif mfr_col in row.index:
-                                sub_dict[mfr_col] = row[mfr_col]
-
-                            # 如果替代料表中存在属性列，添加到替代料项中
-                            if attr_col in sub_row.index:
-                                sub_dict[attr_col] = sub_row[attr_col]
-
-                            new_items.append(sub_dict)
-                            substitute_counter += 1
-            else:
-                # 无替代组时保留原始Item
-                new_row = to_mutable_series(row)
-                new_row['操作类型'] = ''  # 无替代组，操作类型为空
-
-                # 计算Reference中的位号数量
-                reference_text = str(row[ref_col]) if not pd.isna(row[ref_col]) else ''
-                ref_count = count_references(reference_text)
-
-                # 更新Reference和Quantity
-                new_row[ref_col] = reference_text
-                new_row[quantity_col] = ref_count  # 根据位号数量更新Quantity
-
-                new_items.append(new_row)
-                unmatched_count += 1
-
-            # 更新匹配计数（如果有任何替代组）
-            if matched_groups:
-                matched_count += 1
-
-        # 创建最终DataFrame
-        processed_df = to_mutable_dataframe(pd.DataFrame(new_items))
-
-        # 更新完成进度
+        processed_df, matched_count, substitute_count = _expand_sources(
+            entries, bom_header_mapping, sub_header_mapping, groups_by_pn)
+        unmatched_count = len(entries) - len(dnp_rows) - matched_count
+        total_final_items = len(processed_df)
         update_progress(90)
 
-        # 计算处理后的总物料数（用于统计）
-        total_final_items = len(processed_df)
-
-        # 合并相同P/N的行
-        update_status('正在合并相同料号...')
-
-        # 获取P/N列中有重复的值
-        duplicate_pns = processed_df[pn_col][processed_df[pn_col].duplicated(keep=False)].unique()
-
-        # 用于存储合并后的数据
-        merged_rows = []
-        processed_indices = []
-
-        # 跟踪合并物料的详细信息
-        merged_materials = []
-
-        # 处理每个重复的P/N
-        for pn in duplicate_pns:
-            # 获取具有相同P/N的所有行
-            duplicate_rows = processed_df[processed_df[pn_col] == pn]
-
-            if len(duplicate_rows) <= 1:
-                continue
-
-            # 创建合并后的行（基于第一行）
-            merged_row = to_mutable_series(duplicate_rows.iloc[0])
-
-            # 收集所有Reference，维持原顺序
-            all_references = []
-
-            for _, row in duplicate_rows.iterrows():
-                processed_indices.append(row.name)
-
-                # 处理Reference，保持原顺序
-                if not pd.isna(row[ref_col]) and str(row[ref_col]).strip():
-                    refs = [ref.strip() for ref in str(row[ref_col]).split(',')]
-                    for ref in refs:
-                        if ref and ref not in all_references:  # 只添加非空且不重复的引用
-                            all_references.append(ref)
-
-            # 合并后的位号字符串
-            combined_references = ','.join(all_references)
-
-            # 设置合并后的值 - Quantity等于位号的数量
-            merged_row[ref_col] = combined_references
-            # 使用统一的函数计算位号数量
-            merged_row[quantity_col] = count_references(combined_references)
-
-            # 记录合并信息
-            merge_info = {
-                pn_col: pn,
-                '合并行数': len(duplicate_rows),
-                '合并后位号数': count_references(combined_references)
-            }
-
-            # 安全地添加可选字段
-            if desc_col in merged_row:
-                merge_info[desc_col] = merged_row.get(desc_col, '')
-            else:
-                merge_info[desc_col] = ''
-
-            if mfr_col in merged_row:
-                merge_info[mfr_col] = merged_row.get(mfr_col, '')
-
-            if mfr_pn_col in merged_row:
-                merge_info[mfr_pn_col] = merged_row.get(mfr_pn_col, '')
-
-            merged_materials.append(merge_info)
-
-            # 打印调试信息
-            logging.info(f"合并料号 {pn}, 合并后位号数量: {count_references(combined_references)}, 位号: {combined_references}")
-
-            merged_rows.append(merged_row)
-
-        if merge_only and not merged_rows:
-            last_output_path = None
-            set_output_action_buttons_state(False)
-            update_progress(100)
-            no_merge_message = '未发现需要合并的相同物料。\n未生成合并文件，原BOM保持不变。'
-            update_status(no_merge_message, 'green')
-            logging.info('仅合并模式未发现重复料号，未生成输出文件')
-            tkinter.messagebox.showinfo('无需合并', '未发现需要合并的相同物料，未生成合并文件。')
-            return
-
-        # 从原始DataFrame中删除已处理的行
-        processed_df = to_mutable_dataframe(processed_df.drop(processed_indices))
-
-        # 添加合并后的行
-        if merged_rows:
-            merged_df = to_mutable_dataframe(pd.DataFrame(merged_rows))
-            processed_df = to_mutable_dataframe(pd.concat([processed_df, merged_df], ignore_index=True))
-
-        # 确保所有行的Quantity都基于Reference位号计数
-        processed_df['Quantity_new'] = processed_df.apply(
-            lambda row: count_references(row[ref_col]),
-            axis=1
-        )
-
-        # 用新计算的Quantity替换原Quantity
-        processed_df[quantity_col] = processed_df['Quantity_new']
-        processed_df.drop('Quantity_new', axis=1, inplace=True)
-
-        # 更新完成进度
+        # 保留原有列次序和必要字段，即使某一整列为空。
+        columns = list(bom_df.columns) + [c for c in processed_df if c not in bom_df]
+        required = {pn_col, item_col, ref_col, bom_header_mapping["quantity"]}
+        kept = [col for col in columns if col in required or
+                processed_df[col].fillna("").astype(str).str.strip().ne("").any()]
+        processed_df = processed_df[kept]
+        _check_excel_limits(processed_df, header_row, pn_col)
+        update_status("正在写入并回读校验结果...")
         update_progress(95)
-
-        # 按原始Item排序并重新编号
-        try:
-            logging.info("开始Item排序和重新编号")
-            update_status('正在排序和重新编号...')
-
-            # 创建临时列，分别提取主序号和子序号
-            processed_df['主序号'] = processed_df[item_col].apply(
-                lambda x: int(str(x).split('.')[0]) if not pd.isna(x) and '.' in str(x) else
-                         int(x) if not pd.isna(x) and str(x).isdigit() else 999999
-            )
-
-            processed_df['子序号'] = processed_df[item_col].apply(
-                lambda x: int(str(x).split('.')[1]) if not pd.isna(x) and '.' in str(x) else 0
-            )
-
-            # 先按主序号排序，再按子序号排序
-            processed_df = processed_df.sort_values(['主序号', '子序号'])
-
-            # 重置索引，便于按顺序处理
-            processed_df = processed_df.reset_index(drop=True)
-
-            # 获取所有唯一的主序号，并按顺序排列
-            unique_main_numbers = sorted(processed_df['主序号'].unique())
-
-            # 创建主序号映射（老序号->新序号）
-            main_number_map = {old: new+1 for new, old in enumerate(unique_main_numbers)}
-
-            # 创建新的DataFrame存储结果
-            result_df = to_mutable_dataframe(pd.DataFrame(columns=processed_df.columns))
-
-            # 新的连续序号
-            new_seq = 1
-
-            # 用于记录已经编号的物料组
-            processed_sub_groups = set()
-
-            # 处理每个主序号组
-            for main_num in unique_main_numbers:
-                # 获取当前主序号的所有行
-                main_group = to_mutable_dataframe(processed_df[processed_df['主序号'] == main_num].copy())
-
-                # 新的主序号
-                new_main = main_number_map[main_num]
-
-                # 检查组内是否有替代料关系
-                # 如果存在'操作类型'列且有值为'替代插入'或'保留'的行，则认为是替代料关系
-                has_substitute = '操作类型' in main_group.columns and any(
-                    op_type in ['替代插入', '保留'] for op_type in main_group['操作类型'] if not pd.isna(op_type)
-                )
-
-                # 检查是否都是同一物料的不同位号
-                same_material = False
-                if len(main_group) > 1:
-                    # 检查所有行是否有相同的P/N
-                    unique_pns = main_group[pn_col].unique()
-                    same_material = len(unique_pns) == 1
-
-                # 分离带子序号的行和不带子序号的行
-                sub_rows = main_group[main_group['子序号'] > 0]
-                regular_rows = main_group[main_group['子序号'] == 0]
-
-                # 处理带有替代料标记的行
-                if has_substitute and not sub_rows.empty:
-                    # 只对真正的替代料关系使用x.1, x.2格式
-                    sub_rows_result = to_mutable_dataframe(sub_rows.copy())
-                    for idx, row in sub_rows.iterrows():
-                        current_main = row['主序号']
-                        current_sub = row['子序号']
-                        group_id = f"{current_main}.{current_sub}"
-                        if group_id in processed_sub_groups:
-                            continue
-                        processed_sub_groups.add(group_id)
-
-                        sub_rows_result.loc[idx, item_col] = f"{new_seq}.{current_sub}"
-
-                    # 优化concat操作，避免FutureWarning
-                    if not sub_rows_result.empty:
-                        sub_rows_filtered = sub_rows_result.dropna(axis=1, how='all')
-                        result_df = to_mutable_dataframe(pd.concat([result_df, sub_rows_filtered]))
-                    new_seq += 1
-
-                    # 单独处理没有子序号的行，即使主序号相同
-                    if not regular_rows.empty:
-                        # 优化：批量创建DataFrame而不是逐行添加，减少连接操作次数
-                        regular_rows_copies = []
-                        for idx, row in regular_rows.iterrows():
-                            row_copy = to_mutable_series(row)
-                            row_copy[item_col] = str(new_seq)
-                            regular_rows_copies.append(row_copy)
-                            new_seq += 1
-                        if regular_rows_copies:
-                            regular_df = to_mutable_dataframe(pd.DataFrame(regular_rows_copies))
-                            result_df = to_mutable_dataframe(pd.concat([result_df, regular_df.dropna(axis=1, how='all')]))
-
-                # 不是替代料且是同样物料的不同位号 - 仍然按单独序号处理
-                elif same_material and main_group['子序号'].sum() == 0:
-                    # 相同物料的不同位号，每行单独分配序号
-                    # 优化：批量处理
-                    material_rows_copies = []
-                    for idx, row in main_group.iterrows():
-                        row_copy = to_mutable_series(row)
-                        row_copy[item_col] = str(new_seq)
-                        material_rows_copies.append(row_copy)
-                        new_seq += 1
-                    if material_rows_copies:
-                        material_df = to_mutable_dataframe(pd.DataFrame(material_rows_copies))
-                        result_df = to_mutable_dataframe(pd.concat([result_df, material_df.dropna(axis=1, how='all')]))
-
-                # 单行无子序号
-                elif len(main_group) == 1 and main_group.iloc[0]['子序号'] == 0:
-                    main_group[item_col] = str(new_seq)
-                    # 优化concat操作，避免FutureWarning
-                    if not main_group.empty:
-                        # 过滤掉全为NA的列
-                        main_group_filtered = main_group.dropna(axis=1, how='all')
-                        result_df = to_mutable_dataframe(pd.concat([result_df, main_group_filtered]))
-                    new_seq += 1
-
-                # 其他情况（有多行但没有替代料标记）
-                else:
-                    # 其他情况的多行，每行单独分配序号
-                    # 优化：批量处理
-                    other_rows_copies = []
-                    for idx, row in main_group.iterrows():
-                        row_copy = to_mutable_series(row)
-                        row_copy[item_col] = str(new_seq)
-                        other_rows_copies.append(row_copy)
-                        new_seq += 1
-                    if other_rows_copies:
-                        other_df = to_mutable_dataframe(pd.DataFrame(other_rows_copies))
-                        result_df = to_mutable_dataframe(pd.concat([result_df, other_df.dropna(axis=1, how='all')]))
-
-            # 使用处理后的DataFrame
-            processed_df = to_mutable_dataframe(result_df.drop(['主序号', '子序号'], axis=1))
-
-            # 最后按Item排序确保顺序正确
-            try:
-                def natural_sort_key(s):
-                    if pd.isna(s):
-                        return [0, 0]
-                    parts = str(s).split('.')
-                    return [int(parts[0]) if parts[0].isdigit() else 0,
-                           int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0]
-
-                processed_df = processed_df.sort_values(item_col, key=lambda x: x.map(natural_sort_key))
-            except Exception as e:
-                logging.warning(f"最终排序失败: {e}，保持当前顺序")
-
-        except Exception as e:
-            logging.warning(f"重新编号过程中出现错误: {e}，使用备选排序方法")
-            try:
-                # 备选排序方法
-                def natural_sort_key(s):
-                    if pd.isna(s):
-                        return [0, 0]
-                    parts = str(s).split('.')
-                    return [int(parts[0]) if parts[0].isdigit() else 0,
-                           int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0]
-
-                processed_df = processed_df.sort_values(item_col, key=lambda x: x.map(natural_sort_key))
-            except Exception as e2:
-                logging.warning(f"备选排序也失败: {e2}，使用基本排序")
-                try:
-                    processed_df = processed_df.sort_values(item_col)
-                except:
-                    logging.warning("所有排序方法均失败，保持原有顺序")
-
-        # 过滤掉DataFrame中的空白列
-        logging.info("开始过滤空白列")
-        update_status('正在过滤空白列...')
-
-        # 移除所有列都为空的列
-        processed_df = processed_df.dropna(axis=1, how='all')
-
-        # 移除不包含任何数据的列（全为空值或者空字符串）
-        empty_cols = []
-        for col in processed_df.columns:
-            # 检查是否所有值都是空值或空字符串
-            if processed_df[col].isnull().all() or (processed_df[col].astype(str).str.strip() == '').all():
-                empty_cols.append(col)
-
-        # 检查无名列或列名为空格的列
-        for col in processed_df.columns:
-            if col is None or (isinstance(col, str) and col.strip() == ''):
-                empty_cols.append(col)
-
-        # 删除空列
-        if empty_cols:
-            processed_df = processed_df.drop(columns=empty_cols)
-            logging.info(f"已移除 {len(empty_cols)} 个空白列")
-
-        # 确保没有重复的列名
-        processed_df = processed_df.loc[:, ~processed_df.columns.duplicated()]
-        logging.info("已移除重复列")
-
-        # 检查操作类型列是否有有效数据，如果全为空则删除
-        if '操作类型' in processed_df.columns:
-            if processed_df['操作类型'].isnull().all() or (processed_df['操作类型'].astype(str).str.strip() == '').all():
-                processed_df = processed_df.drop(columns=['操作类型'])
-                logging.info("移除无数据的操作类型列")
-
-        # 保存结果
-        with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
-            # 写入数据，不包含索引
-            processed_df.to_excel(writer, index=False, startrow=len(project_info_rows))
-
-            # 获取工作表
-            worksheet = writer.sheets['Sheet1']
-
-            # 获取实际数据列数
+        with _output_sheet(table, output_path, processed_df) as worksheet:
             actual_column_count = len(processed_df.columns)
-
-            # 恢复项目信息行
-            for row_idx, row_data in enumerate(project_info_rows, 1):
-                for col_idx, cell_data in row_data.items():
-                    # 只处理实际数据列范围内的单元格
-                    if col_idx <= actual_column_count:
-                        cell = worksheet.cell(row=row_idx, column=col_idx)
-                        cell.value = cell_data['value']
-
-                        # 恢复字体
-                        cell.font = Font(
-                            name=cell_data['font_name'],
-                            size=cell_data['font_size'],
-                            bold=cell_data['font_bold']
-                        )
-
-                        # 恢复填充
-                        if cell_data['fill_type'] and cell_data['fill_color']:
-                            start_color = cell_data['fill_color']
-                            end_color = cell_data['fill_color']
-                            new_cell = PatternFill(
-                            fill_type=cell_data['fill_type'],
-                                start_color=start_color,
-                                end_color=end_color
-                        )
-                            cell.fill = new_cell
-
-                        # 恢复边框
-                        border_styles = {
-                            'left': cell_data['border_left'],
-                            'right': cell_data['border_right'],
-                            'top': cell_data['border_top'],
-                            'bottom': cell_data['border_bottom']
-                        }
-                        cell.border = Border(**{
-                            side: Side(style=style) if style else None
-                            for side, style in border_styles.items()
-                        })
-
-                        # 恢复对齐
-                        cell.alignment = Alignment(
-                            horizontal=cell_data['alignment_horizontal'],
-                            vertical=cell_data['alignment_vertical']
-                        )
-
-                        # 恢复数字格式
-                        cell.number_format = cell_data['number_format']
+            rows = processed_df.itertuples(index=False, name=None)
+            for r, values in enumerate(chain([processed_df.columns], rows), header_row):
+                for c, value in enumerate(values, 1):
+                    if pd.isna(value):
+                        continue
+                    cell = worksheet.cell(r, c, value)
+                    if isinstance(value, str):
+                        cell.data_type = "s"
 
             # 设置列宽 - 根据表头映射设置
             column_info = {
@@ -2591,7 +2097,6 @@ def process_files():
             op_type_col = processed_df.columns.get_loc('操作类型') + 1 if '操作类型' in processed_df.columns else -1
 
             # 表头行
-            header_row = len(project_info_rows) + 1
 
             # 应用表头样式（只处理实际数据列）
             for col in range(1, actual_column_count + 1):
@@ -2662,162 +2167,6 @@ def process_files():
             # ref_cell = f'A{header_row}:{openpyxl.utils.get_column_letter(worksheet.max_column)}{header_row}'
             # worksheet.auto_filter.ref = ref_cell
 
-            # 设置工作表标题
-            worksheet.title = "BOM"
-
-            # 复制原始BOM文件中的其他工作表（包含样式）
-            logging.info("开始复制原始BOM文件中的其他工作表（包含样式）")
-            try:
-                # 打开原始BOM文件
-                original_wb = openpyxl.load_workbook(bom_path)
-
-                # 遍历所有工作表
-                for sheet_name in original_wb.sheetnames:
-                    # 跳过主工作表（已处理）
-                    if sheet_name == original_wb.active.title:
-                        continue
-
-                    logging.info(f"复制工作表: {sheet_name}")
-
-                    # 复制工作表到新文件
-                    if sheet_name not in writer.book.sheetnames:
-                        # 获取原始工作表
-                        source_sheet = original_wb[sheet_name]
-
-                        # 创建新工作表
-                        target_sheet = writer.book.create_sheet(title=sheet_name)
-
-                        # 复制单元格数据和样式
-                        for row_idx, row in enumerate(source_sheet.rows, 1):
-                            for col_idx, source_cell in enumerate(row, 1):
-                                # 创建新单元格并复制值
-                                target_cell = target_sheet.cell(row=row_idx, column=col_idx, value=source_cell.value)
-
-                                # 复制字体
-                                if source_cell.font:
-                                    target_cell.font = Font(
-                                        name=source_cell.font.name,
-                                        size=source_cell.font.size,
-                                        bold=source_cell.font.bold,
-                                        italic=source_cell.font.italic,
-                                        underline=source_cell.font.underline,
-                                        strike=source_cell.font.strike,
-                                        color=source_cell.font.color
-                                    )
-
-                                # 复制对齐方式
-                                if source_cell.alignment:
-                                    target_cell.alignment = Alignment(
-                                        horizontal=source_cell.alignment.horizontal,
-                                        vertical=source_cell.alignment.vertical,
-                                        textRotation=source_cell.alignment.textRotation,
-                                        wrapText=source_cell.alignment.wrapText,
-                                        shrinkToFit=source_cell.alignment.shrinkToFit,
-                                        indent=source_cell.alignment.indent
-                                    )
-
-                                # 复制边框
-                                if source_cell.border:
-                                    sides = {}
-                                    for side in ['left', 'right', 'top', 'bottom']:
-                                        side_obj = getattr(source_cell.border, side)
-                                        if side_obj and side_obj.style:
-                                            sides[side] = Side(style=side_obj.style, color=side_obj.color)
-                                        else:
-                                            sides[side] = None
-
-                                    target_cell.border = Border(**sides)
-
-                                # 复制填充
-                                if source_cell.fill and source_cell.fill.fill_type != 'none':
-                                    try:
-                                        fill_type = source_cell.fill.fill_type
-
-                                        # 创建新的填充对象
-                                        if fill_type == 'solid' or fill_type == 'solid':
-                                            if hasattr(source_cell.fill, 'start_color') and source_cell.fill.start_color:
-                                                rgb = source_cell.fill.start_color.rgb if hasattr(source_cell.fill.start_color, 'rgb') else None
-                                                if rgb:
-                                                    target_cell.fill = PatternFill(fill_type='solid', start_color=rgb)
-                                    except Exception as fill_error:
-                                        logging.warning(f"复制填充样式失败: {fill_error}")
-
-                                # 复制数字格式
-                                if source_cell.number_format:
-                                    target_cell.number_format = source_cell.number_format
-
-                        # 复制工作表级别的属性
-
-                        # 复制列宽
-                        for col_letter, column_dimensions in source_sheet.column_dimensions.items():
-                            if column_dimensions.width is not None:
-                                target_sheet.column_dimensions[col_letter].width = column_dimensions.width
-
-                                # 复制列的hidden属性
-                                if hasattr(column_dimensions, 'hidden'):
-                                    target_sheet.column_dimensions[col_letter].hidden = column_dimensions.hidden
-
-                        # 复制行高和行的隐藏状态
-                        for row_num, row_dimensions in source_sheet.row_dimensions.items():
-                            if row_dimensions.height is not None:
-                                target_sheet.row_dimensions[row_num].height = row_dimensions.height
-
-                            # 复制行的hidden属性
-                            if hasattr(row_dimensions, 'hidden'):
-                                target_sheet.row_dimensions[row_num].hidden = row_dimensions.hidden
-
-                        # 复制合并单元格
-                        for merged_range in source_sheet.merged_cells.ranges:
-                            target_sheet.merge_cells(str(merged_range))
-
-                        # 复制打印设置
-                        if hasattr(source_sheet, 'page_setup') and hasattr(target_sheet, 'page_setup'):
-                            target_sheet.page_setup.orientation = source_sheet.page_setup.orientation
-                            target_sheet.page_setup.paperSize = source_sheet.page_setup.paperSize
-                            target_sheet.page_setup.fitToHeight = source_sheet.page_setup.fitToHeight
-                            target_sheet.page_setup.fitToWidth = source_sheet.page_setup.fitToWidth
-
-                        # 复制视图设置
-                        if hasattr(source_sheet, 'sheet_view') and hasattr(target_sheet, 'sheet_view'):
-                            target_sheet.sheet_view.showGridLines = source_sheet.sheet_view.showGridLines
-                            target_sheet.sheet_view.zoomScale = source_sheet.sheet_view.zoomScale
-
-                        # 复制冻结窗格设置
-                        if source_sheet.freeze_panes:
-                            target_sheet.freeze_panes = source_sheet.freeze_panes
-
-                        logging.info(f"已复制工作表(含样式): {sheet_name}")
-            except Exception as e:
-                logging.error(f"复制工作表时出错: {e}", exc_info=True)
-                logging.info("尝试使用备用方法复制工作表（仅数据）")
-                try:
-                    # 备用方法：只复制数据
-                    if sheet_name not in writer.book.sheetnames:
-                        # 获取原始工作表
-                        source_sheet = original_wb[sheet_name]
-
-                        # 创建新工作表
-                        target_sheet = writer.book.create_sheet(title=sheet_name)
-
-                        # 只复制单元格数据和基本属性
-                        for row in source_sheet.rows:
-                            for cell in row:
-                                target_sheet.cell(row=cell.row, column=cell.column).value = cell.value
-
-                        # 复制列宽
-                        for col_letter, column_dimensions in source_sheet.column_dimensions.items():
-                            if column_dimensions.width is not None:
-                                target_sheet.column_dimensions[col_letter].width = column_dimensions.width
-
-                        # 复制行高
-                        for row_num, row_dimensions in source_sheet.row_dimensions.items():
-                            if row_dimensions.height is not None:
-                                target_sheet.row_dimensions[row_num].height = row_dimensions.height
-
-                        logging.info(f"已复制工作表(仅数据): {sheet_name}")
-                except Exception as backup_error:
-                    logging.error(f"备用复制方法也失败: {backup_error}", exc_info=True)
-
         # 更新进度为100%完成
         update_progress(100)
 
@@ -2845,11 +2194,24 @@ def process_files():
 
         # ===== 基本统计信息 =====
         stats_info.append("📊 基本统计")
-        stats_info.append(f"• 总物料数: {total_count}个")
+        stats_info.append(f"• 原始物料行数: {total_count}行")
+        expanded_rows = table.data.attrs.get("expanded_rows", ())
+        if expanded_rows:
+            stats_info.append(f"• 已展开位号范围: {len(expanded_rows)}行")
+        stats_info.append("• 临时文件已回读，主表全部输出字段核对通过。")
+        if warnings:
+            stats_info.extend(f"• 请复核：{warning}" for warning in warnings)
         if not merge_only:
-            stats_info.append(f"• 匹配替代料: {matched_count}个")
-            stats_info.append(f"• 未匹配物料: {unmatched_count}个")
+            stats_info.append(f"• 已匹配主料: {matched_count}行")
+            stats_info.append(f"• 未添加替代料: {unmatched_count}行")
         stats_info.append(f"• 处理时长: {time_str}")
+        stats_info.append(f"• 来源: {table.location}")
+        if not merge_only:
+            stats_info.append(f"• 替代料表: {sub.location}")
+        if Path(bom_path).suffix.lower() == ".xlsm":
+            stats_info.append("• 结果为 XLSX，不包含宏。")
+        if table.values_only:
+            stats_info.append("• 旧版 XLS 按值导出，不保留原格式和公式。")
         stats_info.append(f"• 输出文件: {output_path}")
 
         if merge_only:
@@ -2857,19 +2219,20 @@ def process_files():
             stats_info.append("\n📋 合并统计")
             stats_info.append("-" * 40)
             stats_info.append("• 处理模式: 仅合并BOM中相同物料")
-            stats_info.append(f"• 合并后总物料数: {total_final_items}个")
-            stats_info.append(f"• 原始物料总位号数: {original_ref_count}个")
+            stats_info.append(f"• 合并后总物料行数: {total_final_items}行")
+            stats_info.append(f"• 原始装配位号数: {original_ref_count}个")
         else:
             # ===== 替代料统计 =====
             stats_info.append("\n📋 替代料统计")
             stats_info.append("-" * 40)
             stats_info.append(f"• 添加替代料数量: {substitute_count}个")
-            stats_info.append(f"• 添加替代料后总物料数: {total_final_items}个")
-            stats_info.append(f"• 原始物料总位号数: {original_ref_count}个")
+            stats_info.append(f"• 添加替代料后总物料行数: {total_final_items}行")
+            stats_info.append(f"• 原始装配位号数: {original_ref_count}个")
 
         # 计算处理后的总位号数（不含替代料）
-        final_ref_count = sum(count_references(str(row[ref_col])) for _, row in processed_df.iterrows() if row.get('操作类型', '') != '替代插入')
-        stats_info.append(f"• 处理后物料总位号数: {final_ref_count}个")
+        final_ref_count = sum(count_references(row[ref_col]) for row, _, dnp in entries
+                              if not dnp and row.get("操作类型") != "替代插入")
+        stats_info.append(f"• 处理后装配位号数: {final_ref_count}个")
 
         # ===== 物料合并信息 =====
         if merged_materials:
@@ -2879,8 +2242,8 @@ def process_files():
             # 添加合并汇总信息
             total_merged_rows = sum(mat['合并行数'] for mat in merged_materials)
             total_merged_refs = sum(mat['合并后位号数'] for mat in merged_materials)
-            stats_info.append(f"• 共合并{len(merged_materials)}种物料，{total_merged_rows}行 → {len(merged_materials)}行")
-            stats_info.append(f"• 合并后总位号数: {total_merged_refs}个")
+            stats_info.append(f"• 共合并{len(merged_materials)}组物料，{total_merged_rows}行 → {len(merged_materials)}行")
+            stats_info.append(f"• 参与合并的物料合并后位号数: {total_merged_refs}个")
 
             # 显示所有合并物料的详细信息
             if merged_materials:
@@ -2889,15 +2252,15 @@ def process_files():
             for idx, mat in enumerate(merged_materials, 1):
                     stats_info.append(f"\n  物料 {idx}:")
                     stats_info.append(f"  • {pn_col}: {str(mat[pn_col])}")
-                    if mat[desc_col]:
+                    if mat.get(desc_col):
                         # 裁剪描述文本，避免过长
                         desc = str(mat[desc_col])  # 确保desc是字符串类型
                         if len(desc) > 50:
                             desc = desc[:47] + "..."
                         stats_info.append(f"  • 描述: {desc}")
-                    if mat[mfr_pn_col]:
+                    if mat.get(mfr_pn_col):
                         stats_info.append(f"  • 制造商料号: {str(mat[mfr_pn_col])}")
-                    if mat[mfr_col]:
+                    if mat.get(mfr_col):
                         stats_info.append(f"  • 制造商: {str(mat[mfr_col])}")
                     stats_info.append(f"  • 合并: {str(mat['合并行数'])}行 → {str(mat['合并后位号数'])}个位号")
 
@@ -2953,6 +2316,7 @@ def reset_all_config():
 
     try:
         # 更新缓存
+        _import_selections.clear()
         _config_cache = default_config
 
         # 使用save_config函数保存配置，它会同时保存到用户配置文件和程序目录下的config.json文件
